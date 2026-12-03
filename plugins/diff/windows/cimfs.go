@@ -131,7 +131,13 @@ func (c cimDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []mo
 	}
 
 	applyFunc := func(fCtx context.Context, r io.Reader) (int64, error) {
-		return ocicimlayer.ImportCimLayerFromTar(fCtx, r, m.Source, cimPath, parentLayerPaths, parentLayerCimPaths)
+		var n int64
+		err := defaultCimDiffGate.Do(fCtx, func() error {
+			var importErr error
+			n, importErr = ocicimlayer.ImportCimLayerFromTar(fCtx, r, m.Source, cimPath, parentLayerPaths, parentLayerCimPaths)
+			return importErr
+		})
+		return n, err
 	}
 
 	return applyCIMLayerCommon(ctx, desc, c.store, applyFunc, opts...)
@@ -231,7 +237,13 @@ func (c blockCIMDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts
 	}
 
 	applyFunc := func(ctx context.Context, r io.Reader) (int64, error) {
-		return ocicimlayer.ImportBlockCIMLayerWithOpts(ctx, r, layer, importOpts...)
+		var n int64
+		err := defaultCimDiffGate.Do(ctx, func() error {
+			var importErr error
+			n, importErr = ocicimlayer.ImportBlockCIMLayerWithOpts(ctx, r, layer, importOpts...)
+			return importErr
+		})
+		return n, err
 	}
 
 	return applyCIMLayerCommon(ctx, desc, c.store, applyFunc, opts...)
