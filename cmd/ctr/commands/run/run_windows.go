@@ -184,7 +184,7 @@ func NewContainer(ctx context.Context, client *containerd.Client, cliContext *cl
 			Debug: cliContext.Bool("debug"),
 		}
 		if cliContext.IsSet("scrub-logs") {
-			opts.ScrubLogs = cliContext.Bool("scrub-logs")
+			opts.ScrubLogs = new(cliContext.Bool("scrub-logs"))
 		}
 		runtimeOpts = opts
 	}

@@ -14,7 +14,7 @@
    limitations under the License.
 */
 
-package windows
+package cimlayer
 
 import (
 	"context"
@@ -24,8 +24,8 @@ import (
 	"time"
 )
 
-func TestCimDiffGateSerializesConcurrentImports(t *testing.T) {
-	gate := newCimDiffGate()
+func TestGateSerializesConcurrentImports(t *testing.T) {
+	gate := newGate()
 	var active atomic.Int32
 	var maxObserved atomic.Int32
 
@@ -59,8 +59,8 @@ func TestCimDiffGateSerializesConcurrentImports(t *testing.T) {
 	}
 }
 
-func TestCimDiffGateRespectsContextCancellation(t *testing.T) {
-	gate := newCimDiffGate()
+func TestGateRespectsContextCancellation(t *testing.T) {
+	gate := newGate()
 	entered := make(chan struct{})
 	release := make(chan struct{})
 

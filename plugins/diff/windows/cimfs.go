@@ -21,18 +21,23 @@ package windows
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/Microsoft/go-winio"
 	"github.com/Microsoft/hcsshim/pkg/cimfs"
+	"github.com/Microsoft/hcsshim/pkg/ociwclayer"
 	ocicimlayer "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
 	"github.com/containerd/containerd/v2/core/metadata"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/cimlayer"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -132,7 +137,7 @@ func (c cimDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []mo
 
 	applyFunc := func(fCtx context.Context, r io.Reader) (int64, error) {
 		var n int64
-		err := defaultCimDiffGate.Do(fCtx, func() error {
+		err := cimlayer.Do(fCtx, func() error {
 			var importErr error
 			n, importErr = ocicimlayer.ImportCimLayerFromTar(fCtx, r, m.Source, cimPath, parentLayerPaths, parentLayerCimPaths)
 			return importErr
@@ -144,10 +149,103 @@ func (c cimDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []mo
 }
 
 // Compare creates a diff between the given mounts and uploads the result
-// to the content store.
+// to the content store. The upper mount is either a writable snapshot over
+// exactly the layers of the lower mount, whose scratch is exported, or a view
+// of a committed scratch snapshot over exactly the layers of the lower mount,
+// whose layer is the one the scratch was committed from.
 func (c cimDiff) Compare(ctx context.Context, lower, upper []mount.Mount, opts ...diff.Opt) (d ocispec.Descriptor, err error) {
-	// support for generating layer diff of cimfs layers will be added later.
-	return emptyDesc, errdefs.ErrNotImplemented
+	t1 := time.Now()
+	var config diff.Config
+	for _, opt := range opts {
+		if err := opt(&config); err != nil {
+			return emptyDesc, err
+		}
+	}
+	write, err := cimLayerDiff(lower, upper)
+	if err != nil {
+		return emptyDesc, err
+	}
+	desc, err := writeLayerDiff(ctx, c.store, config, func(w io.Writer) error { return write(ctx, w) })
+	if err != nil {
+		return emptyDesc, err
+	}
+	log.G(ctx).WithFields(log.Fields{
+		"d":     time.Since(t1),
+		"dgst":  desc.Digest,
+		"size":  desc.Size,
+		"media": desc.MediaType,
+	}).Debug("diff created")
+	return desc, nil
+}
+
+// cimLayerDiff returns the function that writes the uncompressed layer by
+// which the CimFS mount upper differs from the CimFS mount lower.
+func cimLayerDiff(lower, upper []mount.Mount) (func(context.Context, io.Writer) error, error) {
+	if len(upper) != 1 || upper[0].Type != mount.CimFSMountType {
+		return nil, fmt.Errorf("upper is not a CimFS mount: %w", errdefs.ErrNotImplemented)
+	}
+	var lowerParents []string
+	switch {
+	case len(lower) == 0:
+	case len(lower) == 1 && lower[0].Type == mount.CimFSMountType && lower[0].ReadOnly():
+		var err error
+		if lowerParents, err = lower[0].GetParentPaths(); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("lower is not a read-only CimFS mount: %w", errdefs.ErrNotImplemented)
+	}
+	u := upper[0]
+	upperParents, err := u.GetParentPaths()
+	if err != nil {
+		return nil, err
+	}
+	upperCims, err := mount.GetParentCimPaths(&u)
+	if err != nil {
+		return nil, err
+	}
+
+	if !u.ReadOnly() {
+		if len(upperParents) == 0 || !samePaths(upperParents, lowerParents) {
+			return nil, fmt.Errorf("writable upper is not over the layers of lower: %w", errdefs.ErrNotImplemented)
+		}
+		return func(ctx context.Context, w io.Writer) error {
+			return winio.RunWithPrivileges([]string{winio.SeBackupPrivilege, winio.SeRestorePrivilege}, func() error {
+				return ociwclayer.ExportCimScratchToTar(ctx, w, u.Source, upperCims[0])
+			})
+		}, nil
+	}
+
+	if len(upperParents) == 0 || !samePaths(upperParents[1:], lowerParents) {
+		return nil, fmt.Errorf("upper is not one layer over lower: %w", errdefs.ErrNotImplemented)
+	}
+	tarPath := cimlayer.TarPath(upperParents[0])
+	if _, err := os.Stat(tarPath); errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("layer %s was not committed from a scratch: %w", upperParents[0], errdefs.ErrNotImplemented)
+	} else if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, w io.Writer) error {
+		f, err := os.Open(tarPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(w, f)
+		return err
+	}, nil
+}
+
+func samePaths(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(filepath.Clean(a[i]), filepath.Clean(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // blockCIMDiff does filesystem comparison and application
@@ -238,7 +336,7 @@ func (c blockCIMDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts
 
 	applyFunc := func(ctx context.Context, r io.Reader) (int64, error) {
 		var n int64
-		err := defaultCimDiffGate.Do(ctx, func() error {
+		err := cimlayer.Do(ctx, func() error {
 			var importErr error
 			n, importErr = ocicimlayer.ImportBlockCIMLayerWithOpts(ctx, r, layer, importOpts...)
 			return importErr

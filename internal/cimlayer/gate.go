@@ -14,23 +14,24 @@
    limitations under the License.
 */
 
-package windows
+// Package cimlayer holds what the CimFS snapshotter and differ share.
+package cimlayer
 
 import "context"
 
-// cimDiffGate serializes concurrent CimFS layer imports in-process so that
+// gate serializes concurrent CimFS layer imports in-process so that
 // Windows Server 2022 cimfs.sys does not receive overlapping image-creation
 // IRPs on the shared cim-layers directory (which triggers 0x44
 // MULTIPLE_IRP_COMPLETE_REQUESTS and 0x1ca SYNTHETIC_WATCHDOG_TIMEOUT).
-type cimDiffGate struct {
+type gate struct {
 	sem chan struct{}
 }
 
-func newCimDiffGate() *cimDiffGate {
-	return &cimDiffGate{sem: make(chan struct{}, 1)}
+func newGate() *gate {
+	return &gate{sem: make(chan struct{}, 1)}
 }
 
-func (g *cimDiffGate) Do(ctx context.Context, fn func() error) error {
+func (g *gate) Do(ctx context.Context, fn func() error) error {
 	select {
 	case g.sem <- struct{}{}:
 		defer func() { <-g.sem }()
@@ -40,4 +41,11 @@ func (g *cimDiffGate) Do(ctx context.Context, fn func() error) error {
 	}
 }
 
-var defaultCimDiffGate = newCimDiffGate()
+var defaultGate = newGate()
+
+// Do runs fn when no other CimFS layer import of this process runs, unless ctx
+// ends first. Every import into a layer CIM, by a differ or a snapshotter, must
+// run through Do.
+func Do(ctx context.Context, fn func() error) error {
+	return defaultGate.Do(ctx, fn)
+}
