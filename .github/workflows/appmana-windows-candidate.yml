@@ -129,6 +129,7 @@ jobs:
       - name: Image volume overlayfs unit tests as root
         run: sudo -E PATH=$PATH go test -count=1 -v -run 'TestMutateImageMount|TestImageVolume|TestCleanupImageMounts' ./internal/cri/server -test.root
       - name: Image volume CRI integration tests
+        if: ${{ !cancelled() }}
         run: CONTAINERD_RUNTIME=io.containerd.runc.v2 FOCUS='^TestImageVolume' make cri-integration
   release:
     if: github.ref_type == 'tag'
