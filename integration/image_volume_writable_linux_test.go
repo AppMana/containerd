@@ -80,13 +80,30 @@ func TestImageVolumeWritable(t *testing.T) {
 		WithWritableImageVolumeMount(image, "scratch", "/scratch-again"))
 
 	execOutput(t, first, "sh", "-c", "echo modified > /scratch/etc/os-release && echo new > /scratch/new.txt && rm /scratch/etc/hostname")
+	// Build tools create directories, replace image files by renaming a
+	// temporary file over them (from another filesystem too, where rename
+	// fails with EXDEV and mv copies and unlinks), and create then delete.
+	execOutput(t, first, "sh", "-ec", `
+mkdir /scratch/Resources
+echo created > /scratch/Resources/run.json
+echo renamed > /scratch/etc/.passwd.tmp
+mv -f /scratch/etc/.passwd.tmp /scratch/etc/passwd
+echo moved > /tmp/group.tmp
+mv -f /tmp/group.tmp /scratch/etc/group
+echo x > /scratch/transient && rm /scratch/transient`)
 
 	assert.Equal(t, "modified\n", execOutput(t, second, "cat", "/scratch-again/etc/os-release"))
 	assert.Equal(t, "new\n", execOutput(t, second, "cat", "/scratch-again/new.txt"))
+	assert.Equal(t, "created\n", execOutput(t, second, "cat", "/scratch-again/Resources/run.json"))
+	assert.Equal(t, "renamed\n", execOutput(t, second, "cat", "/scratch-again/etc/passwd"))
+	assert.Equal(t, "moved\n", execOutput(t, second, "cat", "/scratch-again/etc/group"))
+	assert.Equal(t, "missing\n", execOutput(t, second, "sh", "-c", "test -e /scratch-again/transient || test -e /scratch-again/etc/.passwd.tmp || echo missing"))
 	for _, dir := range []string{"/other", "/ro"} {
 		assert.Contains(t, execOutput(t, first, "cat", dir+"/etc/os-release"), "Alpine Linux", dir)
-		assert.Equal(t, "missing\n", execOutput(t, first, "sh", "-c", "test -e "+dir+"/new.txt || echo missing"), dir)
+		assert.Equal(t, "missing\n", execOutput(t, first, "sh", "-c", "test -e "+dir+"/new.txt || test -e "+dir+"/Resources || echo missing"), dir)
 		assert.Equal(t, "present\n", execOutput(t, first, "sh", "-c", "test -e "+dir+"/etc/hostname && echo present"), dir)
+		assert.Contains(t, execOutput(t, first, "cat", dir+"/etc/passwd"), "root:x:0:0", dir)
+		assert.Contains(t, execOutput(t, first, "cat", dir+"/etc/group"), "root:x:0:", dir)
 	}
 
 	_, _, err := runtimeService.ExecSync(first, []string{"touch", "/ro/denied"}, 0)
