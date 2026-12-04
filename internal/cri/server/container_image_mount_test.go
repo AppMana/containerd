@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	criconfig "github.com/containerd/containerd/v2/internal/cri/config"
@@ -90,6 +91,26 @@ func TestMutateImageMountValidation(t *testing.T) {
 			name:  "writable image mount without a volume name",
 			mount: imageVolumeMount("/rw", false, ""),
 			err:   "writable image mount requires the " + testImageVolumeNameAnnotation + " image annotation",
+		},
+		{
+			name:  "writable image mount with a volume name that is not a DNS label",
+			mount: imageVolumeMount("/rw", false, "../escape"),
+			err:   `image volume name "../escape" is not a valid DNS-1123 label`,
+		},
+		{
+			name:  "writable image mount with an uppercase volume name",
+			mount: imageVolumeMount("/rw", false, "Data"),
+			err:   `image volume name "Data" is not a valid DNS-1123 label`,
+		},
+		{
+			name:     "writable image mount with a 63 character volume name",
+			mount:    imageVolumeMount("/rw", false, strings.Repeat("a", 63)),
+			resolved: true,
+		},
+		{
+			name:  "writable image mount with a 64 character volume name",
+			mount: imageVolumeMount("/rw", false, strings.Repeat("a", 64)),
+			err:   "is not a valid DNS-1123 label",
 		},
 		{
 			name: "image mount with a host path",

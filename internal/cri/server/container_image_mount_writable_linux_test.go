@@ -278,8 +278,8 @@ func TestImageVolumeWritableMountKeys(t *testing.T) {
 	assert.NotEqual(t, shared, rwB.HostPath, "writable mounts must not share the read-only key")
 	assert.NotEqual(t, rwA.HostPath, rwB.HostPath, "each writable volume gets its own key")
 	assert.Equal(t, rwA.HostPath, rwASecond.HostPath, "containers mounting the same writable volume share it")
-	assert.Equal(t, e.c.getImageVolumeBaseDir(e.sandboxID), filepath.Dir(rwA.HostPath))
-	assert.Equal(t, e.c.getImageVolumeBaseDir(e.sandboxID), filepath.Dir(rwB.HostPath))
+	assert.Equal(t, filepath.Join(e.c.getImageVolumeBaseDir(e.sandboxID), "volume-a"), rwA.HostPath)
+	assert.Equal(t, filepath.Join(e.c.getImageVolumeBaseDir(e.sandboxID), "volume-b"), rwB.HostPath)
 
 	for _, key := range []string{shared, rwA.HostPath, rwB.HostPath} {
 		info, err := e.snapshotter.Stat(e.ctx, key)
