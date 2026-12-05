@@ -321,6 +321,8 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 
 	// Build tools delete image files, create directories and files, replace
 	// image files by moving a temporary file over them, and create then delete.
+	// The volume keeps the image's ACLs: the root License.txt belongs to
+	// TrustedInstaller and stays, dotnet's LICENSE.txt goes.
 	cmdOutput(t, first, `del /f /s /q C:\scratch\LICENSE.txt`)
 	cmdOutput(t, first, `echo new>C:\scratch\new.txt`)
 	cmdOutput(t, first, `mkdir C:\scratch\Resources && echo created>C:\scratch\Resources\run.json`)
@@ -330,11 +332,12 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	require.Equal(t, "new", cmdOutput(t, second, `type C:\scratch-again\new.txt`))
 	require.Equal(t, "created", cmdOutput(t, second, `type C:\scratch-again\Resources\run.json`))
 	require.Equal(t, "renamed", cmdOutput(t, second, `type C:\scratch-again`+cimfsHosts))
-	cmdFails(t, second, `dir /b /s C:\scratch-again\LICENSE.txt`)
+	require.Equal(t, `C:\scratch-again\License.txt`, cmdOutput(t, second, `dir /b /s C:\scratch-again\LICENSE.txt`))
 	cmdFails(t, second, `dir /b C:\scratch-again\transient`)
 	cmdFails(t, second, `dir /b C:\scratch-again\hosts.tmp`)
 	for _, dir := range []string{`C:\other`, `C:\ro`} {
 		require.NotEmpty(t, cmdOutput(t, first, `type `+dir+`\License.txt`), dir)
+		require.Contains(t, strings.ToLower(cmdOutput(t, first, `dir /b /s `+dir+`\LICENSE.txt`)), `\program files\dotnet\license.txt`, dir)
 		require.Contains(t, strings.ToLower(cmdOutput(t, first, `dir /b /s `+dir+`\dotnet.exe`)), `\program files\dotnet\dotnet.exe`, dir)
 		require.NotEqual(t, "renamed", cmdOutput(t, first, `type `+dir+cimfsHosts), dir)
 		cmdFails(t, first, `dir /b `+dir+`\new.txt`)
@@ -353,7 +356,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	third := run("third", WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`))
 	require.Equal(t, "new", cmdOutput(t, third, `type C:\scratch\new.txt`))
 	require.Equal(t, "renamed", cmdOutput(t, third, `type C:\scratch`+cimfsHosts))
-	cmdFails(t, third, `dir /b /s C:\scratch\LICENSE.txt`)
+	require.Equal(t, `C:\scratch\License.txt`, cmdOutput(t, third, `dir /b /s C:\scratch\LICENSE.txt`))
 	require.Equal(t, roots[0], cimfsMountRoot(t, third, `C:\scratch`))
 
 	t.Log("Another pod sees the image, not this pod's scratch")

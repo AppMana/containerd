@@ -159,10 +159,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $root = 'C:\Program Files\containerd'
           $log = "$env:RUNNER_TEMP\containerd.log"
-          $p = Start-Process "$root\containerd.exe" -ArgumentList '--config', "`"$root\config.toml`"", '--log-level', 'debug' -RedirectStandardError $log -PassThru -NoNewWindow
+          # As production does: a service running as LocalSystem, reading the
+          # default config path.
+          & "$root\containerd.exe" --register-service --log-level debug --log-file $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Service containerd
           $deadline = (Get-Date).AddMinutes(2)
           while (-not (Test-Path '\\.\pipe\containerd-containerd')) {
-            if ($p.HasExited -or (Get-Date) -gt $deadline) { Get-Content $log; throw 'containerd did not start' }
+            if ((Get-Service containerd).Status -ne 'Running' -or (Get-Date) -gt $deadline) { if (Test-Path $log) { Get-Content $log }; throw 'containerd did not start' }
             Start-Sleep -Milliseconds 500
           }
           $testArgs = @('-test.v', '-test.run', '^TestImageVolumeCimFS', '-test.timeout', '30m',
