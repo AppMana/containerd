@@ -18,20 +18,20 @@ package compression
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
 	"testing"
 )
 
-// A default Windows pipe returns at most 4 KiB per read, which caps igzip at a
-// tenth of the rate it decodes a file at. The decoder must be able to read
-// its input in large pieces.
+// The decoder must get its input in large pieces: every read from a pipe is a
+// round trip to the writer.
 func TestCmdStreamDecoderReadsLargeInput(t *testing.T) {
+	const size = 64 << 20
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), stdinReadsHelperEnv+"=1")
-	out, err := cmdStream(cmd, bytes.NewReader(make([]byte, 64<<20)))
+	out, err := cmdStream(cmd, bytes.NewReader(make([]byte, size)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,11 +40,15 @@ func TestCmdStreamDecoderReadsLargeInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	largest, err := strconv.Atoi(string(b))
-	if err != nil {
+	var total, reads int
+	if _, err := fmt.Sscan(string(b), &total, &reads); err != nil {
 		t.Fatalf("helper output %q: %v", b, err)
 	}
-	if largest < 256<<10 {
-		t.Fatalf("largest decoder stdin read was %d bytes, want at least %d", largest, 256<<10)
+	if total != size {
+		t.Fatalf("decoder read %d bytes, want %d", total, size)
+	}
+	t.Logf("decoder read %d bytes in %d reads, %d bytes per read", total, reads, total/reads)
+	if total/reads < 256<<10 {
+		t.Fatalf("decoder read %d bytes per read, want at least %d", total/reads, 256<<10)
 	}
 }

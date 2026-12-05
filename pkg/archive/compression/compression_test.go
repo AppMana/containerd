@@ -47,18 +47,21 @@ func TestMain(m *testing.M) {
 const stdinReadsHelperEnv = "COMPRESSION_TEST_STDIN_READS_HELPER"
 
 // stdinReadsHelper stands in for an external decoder: it reads stdin with a
-// large buffer, as igzip does, and prints the largest single read.
+// large buffer, as igzip does, and prints the bytes and reads it took.
 func stdinReadsHelper() {
 	buf := make([]byte, 4<<20)
-	largest := 0
+	total, reads := 0, 0
 	for {
 		n, err := os.Stdin.Read(buf)
-		largest = max(largest, n)
+		if n > 0 {
+			total += n
+			reads++
+		}
 		if err != nil {
 			break
 		}
 	}
-	fmt.Print(largest)
+	fmt.Print(total, " ", reads)
 }
 
 // generateData generates data that composed of 2 random parts
