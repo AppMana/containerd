@@ -177,7 +177,7 @@ jobs:
           if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
           $text = $out -join "`n"
           if ($text -match '--- SKIP') { throw 'a CimFS image volume test was skipped' }
-          foreach ($name in 'TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone', 'TestImageVolumeCimFSWritable', 'TestImageVolumeCimFSWritableAfterVolumeGone') {
+          foreach ($name in 'TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone', 'TestImageVolumeCimFSWritable', 'TestImageVolumeCimFSWritableAfterVolumeGone', 'TestImageVolumeCimFSWritableRemountKeepsDeletes') {
             if ($text -notmatch "--- PASS: $name ") { throw "$name did not run and pass" }
           }
   linux:

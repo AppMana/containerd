@@ -28,10 +28,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Microsoft/go-winio"
 	"github.com/Microsoft/hcsshim"
 	"github.com/Microsoft/hcsshim/computestorage"
 	"github.com/Microsoft/hcsshim/osversion"
 	"github.com/Microsoft/hcsshim/pkg/cimfs"
+	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
@@ -287,6 +289,9 @@ func hostReplaceBaseFile(t *testing.T, root string) {
 	require.Equal(t, "host", string(b))
 }
 
+// cimfsUnionRecord is where a scratch records the image paths it hides.
+const cimfsUnionRecord = `Windows\container_tombstones.json`
+
 // cimfsBaseFile is a file of the volume image's Nano Server base layer.
 const cimfsBaseFile = `\Windows\System32\drivers\etc\hosts`
 
@@ -495,4 +500,71 @@ func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
 	_, err = containerdClient.SnapshotService("cimfs").Stat(ctx, target)
 	require.True(t, errdefs.IsNotFound(err), "snapshot of the removed pod's writable volume: %v", err)
+}
+
+// TestImageVolumeCimFSWritableRemountKeepsDeletes deletes a base layer file as
+// the first change in its directory on a fresh scratch, has CRI mount the same
+// scratch again, and checks that the file stays deleted and that the scratch
+// now carries the record of the paths it hides.
+func TestImageVolumeCimFSWritableRemountKeepsDeletes(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	EnsureImageExists(t, containerImage)
+	EnsureImageExists(t, volumeImage)
+	cfg, err := CRIConfig()
+	require.NoError(t, err)
+	// The UnionFS state on a scratch admits only SYSTEM; containerd runs as
+	// LocalSystem, this test unmounts with backup and restore privileges.
+	require.NoError(t, winio.EnableProcessPrivileges([]string{winio.SeBackupPrivilege, winio.SeRestorePrivilege}))
+
+	const deleted = `\Windows\System32\drivers\etc\services`
+	sbConfig := PodSandboxConfig("sandbox", "image-volume-cimfs-remount")
+	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
+	require.NoError(t, err)
+	var roots []string
+	defer func() {
+		if err := stopCimfsPodLogged(t, sb, roots...); err != nil {
+			t.Errorf("stop the pod: %v", err)
+		}
+	}()
+	run := func(name string) string {
+		cn, err := runtimeService.CreateContainer(sb, ContainerConfig(name, containerImage,
+			WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+			WithWindowsUsername("ContainerAdministrator"),
+			WithWritableImageVolumeMount(volumeImage, "tomb", `C:\tomb`),
+			WithImageVolumeMount(volumeImage, "", `C:\ro`)), sbConfig)
+		require.NoError(t, err)
+		require.NoError(t, runtimeService.StartContainer(cn))
+		return cn
+	}
+
+	first := run("first")
+	roots = []string{cimfsMountRoot(t, first, `C:\tomb`)}
+	acl := cmdOutput(t, first, `icacls C:\ro`+deleted)
+	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to delete")
+	cmdOutput(t, first, `del /f C:\tomb`+deleted)
+	cmdFails(t, first, `dir /b C:\tomb`+deleted)
+	_, err = os.Stat(filepath.Join(roots[0], cimfsUnionRecord))
+	require.True(t, os.IsNotExist(err), "a fresh scratch has no union record before it unmounts: %v", err)
+	require.NoError(t, runtimeService.StopContainer(first, 10))
+	require.NoError(t, runtimeService.RemoveContainer(first))
+
+	t.Log("Unmount the scratch as sandbox cleanup does, and have CRI mount it again")
+	target := filepath.Join(cfg.StateDir, "image-volumes", sb, "volume-tomb")
+	require.NoError(t, mount.UnmountAll(target, 0))
+	_, err = os.Stat(roots[0])
+	require.Error(t, err, "%s is still mounted", roots[0])
+	require.NoError(t, os.Remove(target))
+	_, err = containerdClient.SnapshotService("cimfs").Stat(ctx, target)
+	require.NoError(t, err, "the scratch's snapshot stays with the pod")
+
+	second := run("second")
+	roots = append(roots, cimfsMountRoot(t, second, `C:\tomb`))
+	cmdFails(t, second, `dir /b C:\tomb`+deleted)
+	require.NotEmpty(t, cmdOutput(t, second, `type C:\ro`+deleted), "the read-only volume still has the file")
+	record, err := os.ReadFile(filepath.Join(roots[1], cimfsUnionRecord))
+	require.NoError(t, err, "the remounted scratch carries the union record")
+	t.Logf("union record: %s", record)
+	require.Contains(t, strings.ToLower(string(record)), `system32\\drivers\\etc\\services`, "the record holds the deleted path, JSON escaped")
+	require.NoError(t, runtimeService.StopContainer(second, 10))
 }
