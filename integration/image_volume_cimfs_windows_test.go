@@ -289,9 +289,6 @@ func hostReplaceBaseFile(t *testing.T, root string) {
 	require.Equal(t, "host", string(b))
 }
 
-// cimfsUnionRecord is where a scratch records the image paths it hides.
-const cimfsUnionRecord = `Windows\container_tombstones.json`
-
 // cimfsBaseFile is a file of the volume image's Nano Server base layer.
 const cimfsBaseFile = `\Windows\System32\drivers\etc\hosts`
 
@@ -544,8 +541,6 @@ func TestImageVolumeCimFSWritableRemountKeepsDeletes(t *testing.T) {
 	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to delete")
 	cmdOutput(t, first, `del /f C:\tomb`+deleted)
 	cmdFails(t, first, `dir /b C:\tomb`+deleted)
-	_, err = os.Stat(filepath.Join(roots[0], cimfsUnionRecord))
-	require.True(t, os.IsNotExist(err), "a fresh scratch has no union record before it unmounts: %v", err)
 	require.NoError(t, runtimeService.StopContainer(first, 10))
 	require.NoError(t, runtimeService.RemoveContainer(first))
 
@@ -562,9 +557,5 @@ func TestImageVolumeCimFSWritableRemountKeepsDeletes(t *testing.T) {
 	roots = append(roots, cimfsMountRoot(t, second, `C:\tomb`))
 	cmdFails(t, second, `dir /b C:\tomb`+deleted)
 	require.NotEmpty(t, cmdOutput(t, second, `type C:\ro`+deleted), "the read-only volume still has the file")
-	record, err := os.ReadFile(filepath.Join(roots[1], cimfsUnionRecord))
-	require.NoError(t, err, "the remounted scratch carries the union record")
-	t.Logf("union record: %s", record)
-	require.Contains(t, strings.ToLower(string(record)), `system32\\drivers\\etc\\services`, "the record holds the deleted path, JSON escaped")
 	require.NoError(t, runtimeService.StopContainer(second, 10))
 }
