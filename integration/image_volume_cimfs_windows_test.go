@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -228,6 +229,33 @@ func cimfsMountRoot(t *testing.T, cn, containerPath string) string {
 	return ""
 }
 
+// stopCimfsPod stops and removes the pod, and on failure logs what the host
+// sees of the scratch volumes at roots.
+func stopCimfsPod(t *testing.T, sb string, roots ...string) {
+	t.Helper()
+	err := runtimeService.StopPodSandbox(sb)
+	if err == nil {
+		err = runtimeService.RemovePodSandbox(sb)
+	}
+	if err != nil {
+		for _, root := range roots {
+			for _, c := range []string{
+				"dir /a /q " + root,
+				"dir /a /q /s " + root + "WcSandboxState",
+				"icacls " + root + "WcSandboxState",
+				"icacls " + root + `WcSandboxState\Hives`,
+				"fsutil reparsepoint query " + root + `WcSandboxState\Hives`,
+			} {
+				out, cErr := exec.Command("cmd", "/c", c).CombinedOutput()
+				t.Logf("%s (%v):\n%s", c, cErr, out)
+			}
+		}
+		out, _ := exec.Command("whoami", "/priv").CombinedOutput()
+		t.Logf("whoami /priv:\n%s", out)
+	}
+	require.NoError(t, err)
+}
+
 func cmdOutput(t *testing.T, cn, command string) string {
 	t.Helper()
 	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c", command}, time.Minute)
@@ -267,7 +295,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	}()
 	run := func(name string, opts ...ContainerOpts) string {
 		cn, err := runtimeService.CreateContainer(sb, ContainerConfig(name, containerImage,
-			append([]ContainerOpts{WithCommand("cmd", "/c", "ping -t 127.0.0.1")}, opts...)...), sbConfig)
+			append([]ContainerOpts{WithCommand("cmd", "/c", "ping -t 127.0.0.1"), WithWindowsUsername("ContainerAdministrator")}, opts...)...), sbConfig)
 		require.NoError(t, err)
 		require.NoError(t, runtimeService.StartContainer(cn))
 		return cn
@@ -331,6 +359,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	})
 	readerCn, err := runtimeService.CreateContainer(reader, ContainerConfig("reader", containerImage,
 		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithWindowsUsername("ContainerAdministrator"),
 		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`)), readerConfig)
 	require.NoError(t, err)
 	require.NoError(t, runtimeService.StartContainer(readerCn))
@@ -341,9 +370,8 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 
 	t.Log("Stop the pod: every volume, scratch and snapshot goes")
 	require.NoError(t, runtimeService.StopContainer(third, 10))
-	require.NoError(t, runtimeService.StopPodSandbox(sb))
-	require.NoError(t, runtimeService.RemovePodSandbox(sb))
 	stopped = true
+	stopCimfsPod(t, sb, roots[:2]...)
 	for _, root := range roots {
 		_, err := os.Stat(root)
 		require.Error(t, err, "%s is still mounted", root)
@@ -376,6 +404,7 @@ func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
 	require.NoError(t, err)
 	cn, err := runtimeService.CreateContainer(sb, ContainerConfig("writer", containerImage,
 		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithWindowsUsername("ContainerAdministrator"),
 		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`)), sbConfig)
 	require.NoError(t, err)
 	require.NoError(t, runtimeService.StartContainer(cn))
@@ -393,8 +422,7 @@ func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
 	_, err = os.Stat(root)
 	require.Error(t, err, "%s is reachable after its scratch was deactivated", root)
 
-	require.NoError(t, runtimeService.StopPodSandbox(sb))
-	require.NoError(t, runtimeService.RemovePodSandbox(sb))
+	stopCimfsPod(t, sb, root)
 	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
 	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
 	_, err = containerdClient.SnapshotService("cimfs").Stat(ctx, target)
