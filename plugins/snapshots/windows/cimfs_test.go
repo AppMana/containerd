@@ -20,7 +20,12 @@ package windows
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Microsoft/hcsshim/pkg/cimfs"
 
 	"github.com/containerd/containerd/v2/core/mount"
 )
@@ -53,5 +58,39 @@ func TestGetOptionByPrefix(t *testing.T) {
 		parsedParentCimPaths[0] != parentCimPaths[0] ||
 		parsedParentCimPaths[1] != parentCimPaths[1] {
 		t.Errorf("Expected `%v`, got `%v`", parentCimPaths, parsedParentCimPaths)
+	}
+}
+
+// Temporary files a CIM writer of an earlier process left would fail the
+// writes of this process, so the snapshotter removes them when it starts.
+func TestCimFSSnapshotterRemovesLeftoverCimTempFiles(t *testing.T) {
+	if !cimfs.IsCimFSSupported() {
+		t.Skip("CimFS is not supported on this host")
+	}
+	root := t.TempDir()
+	cimDir := filepath.Join(root, "snapshots", "snapshots", "cim-layers")
+	if err := os.MkdirAll(cimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"cim-0.tmp", "cim-1.tmp", "1.cim"} {
+		if err := os.WriteFile(filepath.Join(cimDir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sn, err := NewCimFSSnapshotter(filepath.Join(root, "snapshots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sn.Close()
+	es, err := os.ReadDir(cimDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range es {
+		names = append(names, e.Name())
+	}
+	if strings.Join(names, " ") != "1.cim" {
+		t.Errorf("cim-layers holds %v, want only 1.cim", names)
 	}
 }

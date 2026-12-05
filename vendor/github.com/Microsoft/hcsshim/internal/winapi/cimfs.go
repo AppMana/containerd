@@ -3,64 +3,12 @@
 package winapi
 
 import (
-	"sync"
-
 	"github.com/Microsoft/go-winio/pkg/guid"
 	"github.com/sirupsen/logrus"
-	"golang.org/x/sys/windows"
 
 	"github.com/Microsoft/hcsshim/internal/winapi/cimfs"
 	"github.com/Microsoft/hcsshim/internal/winapi/cimwriter"
 	"github.com/Microsoft/hcsshim/internal/winapi/types"
-)
-
-// namedCimLock combines an in-process mutex with a Windows Global named mutex
-// so concurrent cimfs.sys mount/dismount and image-lifecycle calls are
-// serialized across both containerd.exe and every containerd-shim-runhcs-v1.exe
-// process on the host (preventing 0x44 MULTIPLE_IRP_COMPLETE_REQUESTS and
-// 0x1ca SYNTHETIC_WATCHDOG_TIMEOUT on Windows Server 2022).
-type namedCimLock struct {
-	name    string
-	local   sync.Mutex
-	once    sync.Once
-	handle  windows.Handle
-}
-
-func (l *namedCimLock) init() {
-	ptr, err := windows.UTF16PtrFromString(l.name)
-	if err != nil {
-		return
-	}
-	h, err := windows.CreateMutex(nil, false, ptr)
-	if err != nil && h == 0 {
-		// Fallback to Local\ namespace if Global\ is denied for non-elevated callers.
-		localName := "Local\\" + l.name[len("Global\\"):]
-		if lptr, lerr := windows.UTF16PtrFromString(localName); lerr == nil {
-			h, _ = windows.CreateMutex(nil, false, lptr)
-		}
-	}
-	l.handle = h
-}
-
-func (l *namedCimLock) Lock() {
-	l.local.Lock()
-	l.once.Do(l.init)
-	if l.handle != 0 {
-		// Both WAIT_OBJECT_0 and WAIT_ABANDONED grant ownership of the mutex.
-		_, _ = windows.WaitForSingleObject(l.handle, windows.INFINITE)
-	}
-}
-
-func (l *namedCimLock) Unlock() {
-	if l.handle != 0 {
-		_ = windows.ReleaseMutex(l.handle)
-	}
-	l.local.Unlock()
-}
-
-var (
-	cimMountMu          = &namedCimLock{name: `Global\AppManaCimFSMountLock`}
-	cimImageLifecycleMu = &namedCimLock{name: `Global\AppManaCimFSLifecycleLock`}
 )
 
 // LogCimDLLSupport logs which DLL is being used for CIM write operations.
@@ -218,6 +166,20 @@ func CimGetVerificationInformation(blockCimPath string, isSealed *uint32, hashSi
 		cimwriter.CimGetVerificationInformation,
 		cimfs.CimGetVerificationInformation,
 	)(blockCimPath, isSealed, hashSize, signatureSize, fixedHeaderSize, hash, signature)
+}
+
+func CimGetVerificationInformation2(blockCimPath string, flags types.CimGetVerificationInfoFlags, isSealed *uint32, hashSize *uint64, signatureOffset *uint64, signatureSize *uint64, fixedHeaderSize *uint64, hash *byte, signature *byte, signatureType *types.CimSignatureType, hashAlgorithm *types.CimHashAlgorithm) (hr error) {
+	return pickSupported(
+		cimwriter.CimGetVerificationInformation2,
+		cimfs.CimGetVerificationInformation2,
+	)(blockCimPath, flags, isSealed, hashSize, signatureOffset, signatureSize, fixedHeaderSize, hash, signature, signatureType, hashAlgorithm)
+}
+
+func CimQueryBlockInfo(blockCimPath string, cimInfoBufferSize uint32, cimInfoBuffer *types.CimFsCimInfo, requiredBufferSize *uint32, cimCount *uint32) (hr error) {
+	return pickSupported(
+		cimwriter.CimQueryBlockInfo,
+		cimfs.CimQueryBlockInfo,
+	)(blockCimPath, cimInfoBufferSize, cimInfoBuffer, requiredBufferSize, cimCount)
 }
 
 func CimMountVerifiedImage(imagePath string, fsName string, flags uint32, volumeID *guid.GUID, hashSize uint16, hash *byte) error {

@@ -19,15 +19,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/containerd/log"
+	cnitypes "github.com/containernetworking/cni/pkg/types"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	podsandboxtypes "github.com/containerd/containerd/v2/internal/cri/server/podsandbox/types"
 	sandboxstore "github.com/containerd/containerd/v2/internal/cri/store/sandbox"
+	"github.com/containerd/containerd/v2/pkg/netns"
 	"github.com/containerd/errdefs"
 )
 
@@ -149,16 +152,17 @@ func setUpdatedResources(ctx context.Context, sandbox sandboxstore.Sandbox, info
 	return nil
 }
 
+// sandboxNetNSClosed reports whether a sandbox's network namespace is gone.
+// On Windows it queries HNS.
+var sandboxNetNSClosed = (*netns.NetNS).Closed
+
+// checkPodSandboxNetwork returns an error only when the network plugin ran CNI
+// CHECK and reported the sandbox network broken. Failures to reach a verdict,
+// such as an HNS query error or a plugin that could not start, keep the sandbox
+// ready: kubelet recreates a not-ready sandbox and kills all of its containers.
 func (c *criService) checkPodSandboxNetwork(ctx context.Context, sandbox sandboxstore.Sandbox) error {
 	if c.config.CniConfig.NetworkPluginDisableCheckPodStatus || hostNetwork(sandbox.Config) || sandbox.CNIResult == nil {
 		return nil
-	}
-	if sandbox.NetNS != nil {
-		if closed, err := sandbox.NetNS.Closed(); err != nil {
-			return fmt.Errorf("check network namespace closed: %w", err)
-		} else if closed {
-			return nil
-		}
 	}
 	netPlugin := c.getNetworkPlugin(sandbox.RuntimeHandler)
 	if netPlugin == nil {
@@ -169,12 +173,59 @@ func (c *criService) checkPodSandboxNetwork(ctx context.Context, sandbox sandbox
 		return fmt.Errorf("get cni namespace options: %w", err)
 	}
 	return c.sandboxNetworkChecks.check(ctx, sandbox.ID, func(ctx context.Context) error {
+		if sandbox.NetNS != nil {
+			closed, err := netNSClosed(ctx, sandbox.NetNS)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if err != nil {
+				log.G(ctx).WithError(err).Warnf("Skipping CNI CHECK for sandbox %q: network namespace query failed", sandbox.ID)
+				return nil
+			}
+			if closed {
+				return nil
+			}
+		}
 		err := netPlugin.Check(ctx, sandbox.ID, sandbox.NetNSPath, opts...)
 		if err == nil || isCNIPluginCheckUnsupported(err) {
 			return nil
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if !isCNIPluginCheckVerdict(err) {
+			log.G(ctx).WithError(err).Warnf("CNI CHECK for sandbox %q reached no verdict, keeping sandbox ready", sandbox.ID)
+			return nil
+		}
 		return err
 	})
+}
+
+func netNSClosed(ctx context.Context, n *netns.NetNS) (bool, error) {
+	type result struct {
+		closed bool
+		err    error
+	}
+	query := sandboxNetNSClosed
+	done := make(chan result, 1)
+	go func() {
+		closed, err := query(n)
+		done <- result{closed, err}
+	}()
+	select {
+	case r := <-done:
+		return r.closed, r.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// isCNIPluginCheckVerdict reports whether err is an error result the plugin
+// returned from CHECK. libcni reports a plugin that exited without an error
+// result, or could not be started, with code 0.
+func isCNIPluginCheckVerdict(err error) bool {
+	var pluginErr *cnitypes.Error
+	return errors.As(err, &pluginErr) && pluginErr.Code != 0
 }
 
 func isCNIPluginCheckUnsupported(err error) bool {

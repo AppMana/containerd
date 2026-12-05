@@ -189,6 +189,32 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		return emptyDesc, err
 	}
 
+	// TODO darrenstahlmsft: When this is done isolated, we should disable this.
+	// it currently cannot be disabled, unless we add ref counting. Since this is
+	// temporary, leaving it enabled is OK for now.
+	// https://github.com/containerd/containerd/issues/1681
+	if err := winio.EnableProcessPrivileges([]string{winio.SeBackupPrivilege}); err != nil {
+		return emptyDesc, err
+	}
+
+	desc, err := writeLayerDiff(ctx, s.store, config, func(w io.Writer) error {
+		return archive.WriteDiff(ctx, w, "", layers[0], archive.AsWindowsContainerLayerPair(), archive.WithParentLayers(layers[1:]))
+	})
+	if err != nil {
+		return emptyDesc, err
+	}
+	log.G(ctx).WithFields(log.Fields{
+		"d":     time.Since(t1),
+		"dgst":  desc.Digest,
+		"size":  desc.Size,
+		"media": desc.MediaType,
+	}).Debug("diff created")
+	return desc, nil
+}
+
+// writeLayerDiff writes the uncompressed layer tar stream that write produces
+// to the content store, compressed as config asks, and returns its descriptor.
+func writeLayerDiff(ctx context.Context, store content.Store, config diff.Config, write func(io.Writer) error) (_ ocispec.Descriptor, err error) {
 	if config.MediaType == "" {
 		config.MediaType = ocispec.MediaTypeImageLayerGzip
 	}
@@ -210,7 +236,7 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		config.Reference = uniqueRef()
 	}
 
-	cw, err := s.store.Writer(ctx, content.WithRef(config.Reference), content.WithDescriptor(ocispec.Descriptor{
+	cw, err := store.Writer(ctx, content.WithRef(config.Reference), content.WithDescriptor(ocispec.Descriptor{
 		MediaType: config.MediaType,
 	}))
 
@@ -222,7 +248,7 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		if err != nil {
 			cw.Close()
 			if newReference {
-				if abortErr := s.store.Abort(ctx, config.Reference); abortErr != nil {
+				if abortErr := store.Abort(ctx, config.Reference); abortErr != nil {
 					log.G(ctx).WithError(abortErr).WithField("ref", config.Reference).Warnf("failed to delete diff upload")
 				}
 			}
@@ -235,14 +261,6 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		}
 	}
 
-	// TODO darrenstahlmsft: When this is done isolated, we should disable this.
-	// it currently cannot be disabled, unless we add ref counting. Since this is
-	// temporary, leaving it enabled is OK for now.
-	// https://github.com/containerd/containerd/issues/1681
-	if err := winio.EnableProcessPrivileges([]string{winio.SeBackupPrivilege}); err != nil {
-		return emptyDesc, err
-	}
-
 	if compressionType != compression.Uncompressed {
 		dgstr := digest.SHA256.Digester()
 		var compressed io.WriteCloser
@@ -250,8 +268,10 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		if err != nil {
 			return emptyDesc, fmt.Errorf("failed to get compressed stream: %w", err)
 		}
-		err = archive.WriteDiff(ctx, io.MultiWriter(compressed, dgstr.Hash()), "", layers[0], archive.AsWindowsContainerLayerPair(), archive.WithParentLayers(layers[1:]))
-		compressed.Close()
+		err = write(io.MultiWriter(compressed, dgstr.Hash()))
+		if cErr := compressed.Close(); err == nil {
+			err = cErr
+		}
 		if err != nil {
 			return emptyDesc, fmt.Errorf("failed to write compressed diff: %w", err)
 		}
@@ -261,7 +281,7 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		}
 		config.Labels[labels.LabelUncompressed] = dgstr.Digest().String()
 	} else {
-		if err = archive.WriteDiff(ctx, cw, "", layers[0], archive.AsWindowsContainerLayerPair(), archive.WithParentLayers(layers[1:])); err != nil {
+		if err = write(cw); err != nil {
 			return emptyDesc, fmt.Errorf("failed to write diff: %w", err)
 		}
 	}
@@ -278,7 +298,7 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 		}
 	}
 
-	info, err := s.store.Info(ctx, dgst)
+	info, err := store.Info(ctx, dgst)
 	if err != nil {
 		return emptyDesc, fmt.Errorf("failed to get info from content store: %w", err)
 	}
@@ -288,25 +308,16 @@ func (s windowsDiff) Compare(ctx context.Context, lower, upper []mount.Mount, op
 	// Set "containerd.io/uncompressed" label if digest already existed without label
 	if _, ok := info.Labels[labels.LabelUncompressed]; !ok {
 		info.Labels[labels.LabelUncompressed] = config.Labels[labels.LabelUncompressed]
-		if _, err := s.store.Update(ctx, info, "labels."+labels.LabelUncompressed); err != nil {
+		if _, err := store.Update(ctx, info, "labels."+labels.LabelUncompressed); err != nil {
 			return emptyDesc, fmt.Errorf("error setting uncompressed label: %w", err)
 		}
 	}
 
-	desc := ocispec.Descriptor{
+	return ocispec.Descriptor{
 		MediaType: config.MediaType,
 		Size:      info.Size,
 		Digest:    info.Digest,
-	}
-
-	log.G(ctx).WithFields(log.Fields{
-		"d":     time.Since(t1),
-		"dgst":  desc.Digest,
-		"size":  desc.Size,
-		"media": desc.MediaType,
-	}).Debug("diff created")
-
-	return desc, nil
+	}, nil
 }
 
 type readCounter struct {

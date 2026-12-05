@@ -21,19 +21,47 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(stdinReadsHelperEnv) == "1" {
+		stdinReadsHelper()
+		os.Exit(0)
+	}
 	// Force initPigz to be called, so tests start with the same initial state
 	gzipDecompress(context.Background(), strings.NewReader(""))
 	os.Exit(m.Run())
+}
+
+const stdinReadsHelperEnv = "COMPRESSION_TEST_STDIN_READS_HELPER"
+
+// stdinReadsHelper stands in for an external decoder: it reads stdin with a
+// large buffer, as igzip does, and prints the bytes and reads it took.
+func stdinReadsHelper() {
+	buf := make([]byte, 4<<20)
+	total, reads := 0, 0
+	for {
+		n, err := os.Stdin.Read(buf)
+		if n > 0 {
+			total += n
+			reads++
+		}
+		if err != nil {
+			break
+		}
+	}
+	fmt.Print(total, " ", reads)
 }
 
 // generateData generates data that composed of 2 random parts
@@ -120,7 +148,7 @@ func TestCompressDecompressPigz(t *testing.T) {
 
 	decompressor := testCompressDecompress(t, 1024*1024, Gzip)
 	wrapper := decompressor.(*readCloserWrapper)
-	_, ok := wrapper.Reader.(*io.PipeReader)
+	_, ok := wrapper.Reader.(*readAhead)
 	if !ok {
 		t.Fatalf("unexpected compressor type: %T", wrapper.Reader)
 	}
@@ -188,6 +216,63 @@ func TestCmdStreamBad(t *testing.T) {
 		t.Fatalf("wrong error: %s", err.Error())
 	} else if string(buf) != "hello\n" {
 		t.Fatalf("wrong output: %s", string(buf))
+	}
+}
+
+// The decoder must keep decompressing while the consumer is busy writing the
+// previous output (layer apply writes files between reads). A decoder that can
+// only run as far ahead as the OS pipe buffer leaves the consumer waiting for
+// input whenever it comes back for more.
+func TestCmdStreamDecoderRunsAheadOfConsumer(t *testing.T) {
+	const size = 4 << 20
+	done := filepath.Join(t.TempDir(), "done")
+	cmd := exec.Command("sh", "-c", `head -c "$0" /dev/zero && touch "$1"`, "4194304", done)
+	out, err := cmdStream(cmd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(done); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("decoder could not write %d bytes before the consumer read any", size)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	buf, err := io.ReadAll(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buf) != size || !bytes.Equal(buf, make([]byte, size)) {
+		t.Fatalf("read %d bytes, want %d zero bytes", len(buf), size)
+	}
+}
+
+// Closing the stream before the decoder finishes must stop a decoder that
+// would otherwise write forever.
+func TestCmdStreamCloseBeforeEOF(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "exec cat /dev/zero")
+	out, err := cmdStream(cmd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(out, make([]byte, 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		if time.Now().After(deadline) {
+			t.Fatal("decoder still running after Close")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

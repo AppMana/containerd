@@ -36,7 +36,7 @@ func TestCheckPodSandboxStatusBoundary(t *testing.T) {
 		called   bool
 	}{
 		{"healthy", nil, "SANDBOX_READY", runtime.PodSandboxState_SANDBOX_READY, true},
-		{"stale IPv6", errors.New("outside current enabled IPPools"), "SANDBOX_READY", runtime.PodSandboxState_SANDBOX_NOTREADY, true},
+		{"stale IPv6", checkVerdict("outside current enabled IPPools"), "SANDBOX_READY", runtime.PodSandboxState_SANDBOX_NOTREADY, true},
 		{"unsupported", errors.New("unknown CNI_COMMAND"), "SANDBOX_READY", runtime.PodSandboxState_SANDBOX_READY, true},
 		{"already not ready", nil, "SANDBOX_NOTREADY", runtime.PodSandboxState_SANDBOX_NOTREADY, false},
 	} {
@@ -65,7 +65,7 @@ func TestCheckPodSandboxStatusBoundary(t *testing.T) {
 func TestCheckFailureSharedByListAndStatus(t *testing.T) {
 	c := newTestCRIService()
 	plugin := newCountingCheckPlugin()
-	plugin.setErr(errors.New("pod IP is outside current enabled IPPools"))
+	plugin.setErr(checkVerdict("pod IP is outside current enabled IPPools"))
 	c.netPlugin[defaultNetworkPlugin] = plugin
 	c.sandboxService = checkStatusService{&fakeSandboxService{}, "SANDBOX_READY"}
 	sb := sandboxstore.NewSandbox(sandboxstore.Metadata{ID: "broken", Name: "test", Config: &runtime.PodSandboxConfig{Metadata: &runtime.PodSandboxMetadata{Name: "pod", Namespace: "test", Uid: "uid"}}, NetNSPath: "/proc/self/ns/net", CNIResult: &cni.Result{}}, sandboxstore.Status{State: sandboxstore.StateReady, CreatedAt: time.Now()})

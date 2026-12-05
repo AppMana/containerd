@@ -21,20 +21,26 @@ package windows
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 
+	"github.com/Microsoft/go-winio"
 	"github.com/Microsoft/go-winio/pkg/security"
 	"github.com/Microsoft/go-winio/vhd"
 	"github.com/Microsoft/hcsshim"
 	"github.com/Microsoft/hcsshim/computestorage"
 	"github.com/Microsoft/hcsshim/pkg/cimfs"
+	"github.com/Microsoft/hcsshim/pkg/ociwclayer"
+	ocicimlayer "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
+	"github.com/containerd/containerd/v2/internal/cimlayer"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -129,14 +135,35 @@ func NewCimFSSnapshotter(root string) (snapshots.Snapshotter, error) {
 		return nil, fmt.Errorf("failed to init base scratch VHD: %w", err)
 	}
 
-	if err = os.MkdirAll(filepath.Join(baseSn.info.HomeDir, "cim-layers"), 0755); err != nil {
+	cimDir := filepath.Join(baseSn.info.HomeDir, "cim-layers")
+	if err = os.MkdirAll(cimDir, 0755); err != nil {
+		return nil, err
+	}
+	if err = removeCimTempFiles(cimDir); err != nil {
 		return nil, err
 	}
 
 	return &cimFSSnapshotter{
 		windowsBaseSnapshotter: baseSn,
-		cimDir:                 filepath.Join(baseSn.info.HomeDir, "cim-layers"),
+		cimDir:                 cimDir,
 	}, nil
+}
+
+// removeCimTempFiles removes the temporary files that CIM writers of earlier
+// processes left in cimDir. cimfs.dll names them after a counter of the
+// writing process, so a file left behind fails the write of a later process
+// that reaches the same count with "The file exists".
+func removeCimTempFiles(cimDir string) error {
+	files, err := filepath.Glob(filepath.Join(cimDir, "cim-*.tmp"))
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil {
+			return fmt.Errorf("failed to remove leftover CIM temporary file: %w", err)
+		}
+	}
+	return nil
 }
 
 // getLayerCimPath returns the path of the cim file for the given snapshot. Note that this function doesn't
@@ -209,7 +236,9 @@ func (s *cimFSSnapshotter) Mounts(ctx context.Context, key string) (_ []mount.Mo
 
 func (s *cimFSSnapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
 	if !strings.Contains(key, snapshots.UnpackKeyPrefix) {
-		return fmt.Errorf("committing a scratch snapshot to read-only cim layer isn't supported yet")
+		if err := s.convertScratchToCim(ctx, key); err != nil {
+			return err
+		}
 	}
 
 	return s.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
@@ -223,6 +252,88 @@ func (s *cimFSSnapshotter) Commit(ctx context.Context, name, key string, opts ..
 
 		return nil
 	})
+}
+
+// convertScratchToCim turns the active scratch snapshot key into a layer CIM
+// over its parents, the way an image layer is imported: its changes are
+// exported as an OCI layer, kept beside the snapshot for the cimfs differ to
+// compare against, and imported into the snapshot's layer CIM. The scratch is
+// then removed, so that the snapshot is a read-only layer like any other.
+func (s *cimFSSnapshotter) convertScratchToCim(ctx context.Context, key string) (retErr error) {
+	var sn storage.Snapshot
+	var info snapshots.Info
+	if err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) (err error) {
+		if sn, err = storage.GetSnapshot(ctx, key); err != nil {
+			return err
+		}
+		_, info, _, err = storage.GetInfo(ctx, key)
+		return err
+	}); err != nil {
+		return fmt.Errorf("failed to get snapshot %s: %w", key, err)
+	}
+	if sn.Kind != snapshots.KindActive {
+		return fmt.Errorf("snapshot %s is not active: %w", key, errdefs.ErrFailedPrecondition)
+	}
+	if len(sn.ParentIDs) == 0 {
+		return fmt.Errorf("scratch snapshot %s has no parent layers: %w", key, errdefs.ErrFailedPrecondition)
+	}
+	if _, ok := info.Labels[uvmScratchLabel]; ok {
+		return fmt.Errorf("committing a utility VM scratch snapshot isn't supported: %w", errdefs.ErrNotImplemented)
+	}
+
+	snDir := s.getSnapshotDir(sn.ID)
+	scratch := filepath.Join(snDir, "sandbox.vhdx")
+	cimPath := s.getLayerCimPath(sn.ID)
+	parentLayerPaths := s.parentIDsToParentPaths(sn.ParentIDs)
+	parentLayerCimPaths := s.parentIDsToCimPaths(sn.ParentIDs)
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if err := cimfs.DestroyCim(ctx, cimPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.G(ctx).WithError(err).WithField("cim", cimPath).Warn("failed to clean up layer CIM of failed commit")
+		}
+		entries, err := os.ReadDir(snDir)
+		if err != nil {
+			log.G(ctx).WithError(err).WithField("dir", snDir).Warn("failed to clean up failed commit")
+			return
+		}
+		for _, e := range entries {
+			if strings.EqualFold(e.Name(), filepath.Base(scratch)) {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(snDir, e.Name())); err != nil {
+				log.G(ctx).WithError(err).WithField("path", filepath.Join(snDir, e.Name())).Warn("failed to clean up failed commit")
+			}
+		}
+	}()
+
+	tarPath := cimlayer.TarPath(snDir)
+	f, err := os.OpenFile(tarPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := winio.RunWithPrivileges([]string{winio.SeBackupPrivilege, winio.SeRestorePrivilege}, func() error {
+		return ociwclayer.ExportCimScratchToTar(ctx, f, snDir, parentLayerCimPaths[0])
+	}); err != nil {
+		return fmt.Errorf("failed to export scratch of %s: %w", key, err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := cimlayer.Do(ctx, func() error {
+		return winio.RunWithPrivileges([]string{winio.SeSecurityPrivilege}, func() error {
+			_, err := ocicimlayer.ImportCimLayerFromTar(ctx, f, snDir, cimPath, parentLayerPaths, parentLayerCimPaths)
+			return err
+		})
+	}); err != nil {
+		return fmt.Errorf("failed to import scratch of %s into %s: %w", key, cimPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Remove(scratch)
 }
 
 // Remove abandons the transaction identified by key. All resources

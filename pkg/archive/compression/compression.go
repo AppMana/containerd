@@ -284,28 +284,140 @@ func gzipDecompress(ctx context.Context, buf io.Reader) (io.ReadCloser, error) {
 	return cmdStream(exec.CommandContext(ctx, gzipPath, "-d", "-c"), buf)
 }
 
+const (
+	// cmdStreamChunkSize and cmdStreamChunks bound how far an external
+	// decoder may run ahead of the consumer.
+	cmdStreamChunkSize = 1 << 20
+	cmdStreamChunks    = 32
+)
+
+var cmdStreamChunkPool = sync.Pool{
+	New: func() any { return make([]byte, cmdStreamChunkSize) },
+}
+
+// cmdStream runs cmd with in as its stdin and returns its stdout. Input is
+// written and output is read ahead in chunks of cmdStreamChunkSize through
+// pipes that buffer a whole chunk, up to cmdStreamChunks chunks ahead of the
+// consumer, so the decoder keeps running while the consumer is busy with
+// earlier output.
 func cmdStream(cmd *exec.Cmd, in io.Reader) (io.ReadCloser, error) {
-	reader, writer := io.Pipe()
-
-	cmd.Stdin = in
-	cmd.Stdout = writer
-
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-
-	if err := cmd.Start(); err != nil {
+	stdinR, stdinW, err := newCmdPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutR, stdoutW, err := newCmdPipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
 		return nil, err
 	}
 
+	var errBuf bytes.Buffer
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = &errBuf
+
+	err = cmd.Start()
+	stdinR.Close()
+	stdoutW.Close()
+	if err != nil {
+		stdinW.Close()
+		stdoutR.Close()
+		return nil, err
+	}
+
+	copied := make(chan struct{})
 	go func() {
-		if err := cmd.Wait(); err != nil {
-			writer.CloseWithError(fmt.Errorf("%s: %s", err, errBuf.String()))
-		} else {
-			writer.Close()
+		defer close(copied)
+		defer stdinW.Close()
+		if in == nil {
+			return
+		}
+		buf := cmdStreamChunkPool.Get().([]byte)
+		defer cmdStreamChunkPool.Put(buf)
+		// Hide ReaderFrom and WriterTo so the copy moves whole chunks.
+		_, _ = io.CopyBuffer(struct{ io.Writer }{stdinW}, struct{ io.Reader }{in}, buf)
+	}()
+
+	r := &readAhead{
+		chunks: make(chan []byte, cmdStreamChunks),
+		done:   make(chan struct{}),
+	}
+	go func() {
+		defer close(r.chunks)
+		defer stdoutR.Close()
+		wait := func() error {
+			err := cmd.Wait()
+			<-copied
+			return err
+		}
+		for {
+			buf := cmdStreamChunkPool.Get().([]byte)
+			n, err := io.ReadFull(stdoutR, buf)
+			if n > 0 {
+				select {
+				case r.chunks <- buf[:n]:
+				case <-r.done:
+					cmdStreamChunkPool.Put(buf)
+					// Closing the read end fails the decoder's next write.
+					stdoutR.Close()
+					_ = wait()
+					return
+				}
+			} else {
+				cmdStreamChunkPool.Put(buf)
+			}
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				if err := wait(); err != nil {
+					r.err = fmt.Errorf("%s: %s", err, errBuf.String())
+				}
+				return
+			}
+			if err != nil {
+				_ = wait()
+				r.err = err
+				return
+			}
 		}
 	}()
 
-	return reader, nil
+	return r, nil
+}
+
+// readAhead hands out the chunks read by cmdStream's reader goroutine. err is
+// written by that goroutine before it closes chunks.
+type readAhead struct {
+	chunks    chan []byte
+	done      chan struct{}
+	cur       []byte
+	off       int
+	err       error
+	closeOnce sync.Once
+}
+
+func (r *readAhead) Read(p []byte) (int, error) {
+	for r.off == len(r.cur) {
+		if r.cur != nil {
+			cmdStreamChunkPool.Put(r.cur[:cap(r.cur)])
+			r.cur, r.off = nil, 0
+		}
+		chunk, ok := <-r.chunks
+		if !ok {
+			if r.err != nil {
+				return 0, r.err
+			}
+			return 0, io.EOF
+		}
+		r.cur = chunk
+	}
+	n := copy(p, r.cur[r.off:])
+	r.off += n
+	return n, nil
+}
+
+func (r *readAhead) Close() error {
+	r.closeOnce.Do(func() { close(r.done) })
+	return nil
 }
 
 func detectCommand(path, disableEnvName string) string {
