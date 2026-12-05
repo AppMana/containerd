@@ -33,21 +33,6 @@ import (
 	criruntime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
-func WithWritableImageVolumeMount(image, volumeName, containerPath string) ContainerOpts {
-	return func(c *criruntime.ContainerConfig) {
-		containerPath, _ = filepath.Abs(containerPath)
-		c.Mounts = append(c.Mounts, &criruntime.Mount{
-			ContainerPath: containerPath,
-			Image: &criruntime.ImageSpec{
-				Image:       image,
-				Annotations: map[string]string{"io.kubernetes.cri.image-volume-name": volumeName},
-			},
-			Readonly:       false,
-			SelinuxRelabel: true,
-		})
-	}
-}
-
 func execOutput(t *testing.T, cnID string, cmd ...string) string {
 	t.Helper()
 	stdout, stderr, err := runtimeService.ExecSync(cnID, cmd, 0)

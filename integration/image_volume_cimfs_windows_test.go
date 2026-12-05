@@ -27,10 +27,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/computestorage"
 	"github.com/Microsoft/hcsshim/osversion"
 	"github.com/Microsoft/hcsshim/pkg/cimfs"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
@@ -207,4 +210,193 @@ func TestImageVolumeCimFSAfterVolumeGone(t *testing.T) {
 		return nil
 	}))
 	require.Empty(t, leaked, "image volume snapshots of the removed pod")
+}
+
+// cimfsMountRoot returns the host path of the container's mount at
+// containerPath.
+func cimfsMountRoot(t *testing.T, cn, containerPath string) string {
+	t.Helper()
+	status, err := runtimeService.ContainerStatus(cn)
+	require.NoError(t, err)
+	for _, m := range status.GetMounts() {
+		if strings.EqualFold(m.GetContainerPath(), containerPath) {
+			require.True(t, strings.HasPrefix(m.GetHostPath(), `\\?\Volume{`), "host path %q of %s is not a mounted volume", m.GetHostPath(), containerPath)
+			return m.GetHostPath()
+		}
+	}
+	t.Fatalf("container %s has no mount at %s", cn, containerPath)
+	return ""
+}
+
+func cmdOutput(t *testing.T, cn, command string) string {
+	t.Helper()
+	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c", command}, time.Minute)
+	require.NoError(t, err, "%s: %s %s", command, stdout, stderr)
+	return strings.TrimSpace(strings.ReplaceAll(string(stdout), "\r", ""))
+}
+
+func cmdFails(t *testing.T, cn, command string) {
+	t.Helper()
+	stdout, _, err := runtimeService.ExecSync(cn, []string{"cmd", "/c", command}, time.Minute)
+	require.Error(t, err, "%s succeeded: %s", command, stdout)
+}
+
+const cimfsHosts = `\Windows\System32\drivers\etc\hosts`
+
+// TestImageVolumeCimFSWritable gives each writable image volume of a pod its
+// own scratch over the image on the cimfs snapshotter: containers of the pod
+// share it, other volumes and pods see the image, and stopping the pod
+// releases every volume and snapshot.
+func TestImageVolumeCimFSWritable(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	EnsureImageExists(t, containerImage)
+	EnsureImageExists(t, volumeImage)
+	cfg, err := CRIConfig()
+	require.NoError(t, err)
+
+	sbConfig := PodSandboxConfig("sandbox", "image-volume-cimfs-writable")
+	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
+	require.NoError(t, err)
+	stopped := false
+	defer func() {
+		if !stopped {
+			runtimeService.StopPodSandbox(sb)
+			runtimeService.RemovePodSandbox(sb)
+		}
+	}()
+	run := func(name string, opts ...ContainerOpts) string {
+		cn, err := runtimeService.CreateContainer(sb, ContainerConfig(name, containerImage,
+			append([]ContainerOpts{WithCommand("cmd", "/c", "ping -t 127.0.0.1")}, opts...)...), sbConfig)
+		require.NoError(t, err)
+		require.NoError(t, runtimeService.StartContainer(cn))
+		return cn
+	}
+
+	first := run("first",
+		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`),
+		WithWritableImageVolumeMount(volumeImage, "other", `C:\other`),
+		WithImageVolumeMount(volumeImage, "", `C:\ro`))
+	second := run("second", WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch-again`))
+
+	// Build tools delete image files, create directories and files, replace
+	// image files by moving a temporary file over them, and create then delete.
+	cmdOutput(t, first, `del /s /q C:\scratch\LICENSE.txt`)
+	cmdOutput(t, first, `echo new>C:\scratch\new.txt`)
+	cmdOutput(t, first, `mkdir C:\scratch\Resources && echo created>C:\scratch\Resources\run.json`)
+	cmdOutput(t, first, `echo renamed>C:\scratch\hosts.tmp && move /y C:\scratch\hosts.tmp C:\scratch`+cimfsHosts)
+	cmdOutput(t, first, `echo x>C:\scratch\transient && del C:\scratch\transient`)
+
+	require.Equal(t, "new", cmdOutput(t, second, `type C:\scratch-again\new.txt`))
+	require.Equal(t, "created", cmdOutput(t, second, `type C:\scratch-again\Resources\run.json`))
+	require.Equal(t, "renamed", cmdOutput(t, second, `type C:\scratch-again`+cimfsHosts))
+	cmdFails(t, second, `dir /b /s C:\scratch-again\LICENSE.txt`)
+	cmdFails(t, second, `dir /b C:\scratch-again\transient`)
+	cmdFails(t, second, `dir /b C:\scratch-again\hosts.tmp`)
+	for _, dir := range []string{`C:\other`, `C:\ro`} {
+		require.NotEmpty(t, cmdOutput(t, first, `type `+dir+`\License.txt`), dir)
+		require.Contains(t, strings.ToLower(cmdOutput(t, first, `dir /b /s `+dir+`\dotnet.exe`)), `\program files\dotnet\dotnet.exe`, dir)
+		require.NotEqual(t, "renamed", cmdOutput(t, first, `type `+dir+cimfsHosts), dir)
+		cmdFails(t, first, `dir /b `+dir+`\new.txt`)
+		cmdFails(t, first, `dir /b `+dir+`\Resources`)
+	}
+	cmdFails(t, first, `echo x>C:\ro\denied.txt`)
+
+	roots := []string{
+		cimfsMountRoot(t, first, `C:\scratch`),
+		cimfsMountRoot(t, first, `C:\other`),
+		cimfsMountRoot(t, first, `C:\ro`),
+	}
+	require.Equal(t, roots[0], cimfsMountRoot(t, second, `C:\scratch-again`), "containers of a pod share a writable volume")
+	require.NotEqual(t, roots[0], roots[1], "each writable volume has its own scratch")
+
+	t.Log("Restart the containers: the scratch stays with the pod")
+	for _, cn := range []string{first, second} {
+		require.NoError(t, runtimeService.StopContainer(cn, 10))
+		require.NoError(t, runtimeService.RemoveContainer(cn))
+	}
+	third := run("third", WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`))
+	require.Equal(t, "new", cmdOutput(t, third, `type C:\scratch\new.txt`))
+	require.Equal(t, "renamed", cmdOutput(t, third, `type C:\scratch`+cimfsHosts))
+	cmdFails(t, third, `dir /b /s C:\scratch\LICENSE.txt`)
+	require.Equal(t, roots[0], cimfsMountRoot(t, third, `C:\scratch`))
+
+	t.Log("Another pod sees the image, not this pod's scratch")
+	readerConfig := PodSandboxConfig("reader", "image-volume-cimfs-writable")
+	reader, err := runtimeService.RunPodSandbox(readerConfig, *runtimeHandler)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		runtimeService.StopPodSandbox(reader)
+		runtimeService.RemovePodSandbox(reader)
+	})
+	readerCn, err := runtimeService.CreateContainer(reader, ContainerConfig("reader", containerImage,
+		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`)), readerConfig)
+	require.NoError(t, err)
+	require.NoError(t, runtimeService.StartContainer(readerCn))
+	require.NotEmpty(t, cmdOutput(t, readerCn, `type C:\scratch\License.txt`))
+	require.NotEqual(t, "renamed", cmdOutput(t, readerCn, `type C:\scratch`+cimfsHosts))
+	cmdFails(t, readerCn, `dir /b C:\scratch\new.txt`)
+	require.NotEqual(t, roots[0], cimfsMountRoot(t, readerCn, `C:\scratch`), "pods do not share a writable volume")
+
+	t.Log("Stop the pod: every volume, scratch and snapshot goes")
+	require.NoError(t, runtimeService.StopContainer(third, 10))
+	require.NoError(t, runtimeService.StopPodSandbox(sb))
+	require.NoError(t, runtimeService.RemovePodSandbox(sb))
+	stopped = true
+	for _, root := range roots {
+		_, err := os.Stat(root)
+		require.Error(t, err, "%s is still mounted", root)
+	}
+	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
+	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
+	var leaked []string
+	require.NoError(t, containerdClient.SnapshotService("cimfs").Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		if strings.Contains(info.Name, sb) {
+			leaked = append(leaked, info.Name)
+		}
+		return nil
+	}))
+	require.Empty(t, leaked, "image volume snapshots of the removed pod")
+}
+
+// TestImageVolumeCimFSWritableAfterVolumeGone stops and removes a pod whose
+// writable image volume lost its UnionFS filter and scratch activation, as
+// after the host restarts.
+func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	EnsureImageExists(t, containerImage)
+	EnsureImageExists(t, volumeImage)
+	cfg, err := CRIConfig()
+	require.NoError(t, err)
+
+	sbConfig := PodSandboxConfig("sandbox", "image-volume-cimfs-writable-gone")
+	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
+	require.NoError(t, err)
+	cn, err := runtimeService.CreateContainer(sb, ContainerConfig("writer", containerImage,
+		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`)), sbConfig)
+	require.NoError(t, err)
+	require.NoError(t, runtimeService.StartContainer(cn))
+	cmdOutput(t, cn, `echo new>C:\scratch\new.txt`)
+	root := cimfsMountRoot(t, cn, `C:\scratch`)
+	require.NoError(t, runtimeService.StopContainer(cn, 10))
+
+	target := filepath.Join(cfg.StateDir, "image-volumes", sb, "volume-scratch")
+	mounts, err := containerdClient.SnapshotService("cimfs").Mounts(ctx, target)
+	require.NoError(t, err)
+	require.Len(t, mounts, 1)
+	require.NoError(t, computestorage.DetachOverlayFilter(ctx, root, "UnionFS"))
+	home, id := filepath.Split(mounts[0].Source)
+	require.NoError(t, hcsshim.DeactivateLayer(hcsshim.DriverInfo{HomeDir: home}, id))
+	_, err = os.Stat(root)
+	require.Error(t, err, "%s is reachable after its scratch was deactivated", root)
+
+	require.NoError(t, runtimeService.StopPodSandbox(sb))
+	require.NoError(t, runtimeService.RemovePodSandbox(sb))
+	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
+	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
+	_, err = containerdClient.SnapshotService("cimfs").Stat(ctx, target)
+	require.True(t, errdefs.IsNotFound(err), "snapshot of the removed pod's writable volume: %v", err)
 }

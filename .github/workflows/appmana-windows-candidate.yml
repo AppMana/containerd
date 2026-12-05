@@ -153,7 +153,7 @@ jobs:
           $content = $content -replace 'max_concurrent_unpacks = 1', ("max_concurrent_unpacks = 1`n`n            [[plugins.'io.containerd.transfer.v1.local'.unpack_config]]`n              platform = 'windows/amd64'`n              snapshotter = 'cimfs'`n              differ = 'cimfs'")
           if ($content -notmatch "snapshotter = 'cimfs'" -or $content -notmatch "'windows-lcow', 'cimfs'\]") { throw 'cimfs configuration was not applied' }
           [IO.File]::WriteAllText("$root\config.toml", $content, [Text.UTF8Encoding]::new($false))
-      - name: Read-only image volume on cimfs through container and pod restarts
+      - name: Image volumes on cimfs through container and pod restarts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -172,7 +172,10 @@ jobs:
           $out
           if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
           $text = $out -join "`n"
-          if ($text -match '--- SKIP' -or $text -notmatch '--- PASS: TestImageVolumeCimFS ' -or $text -notmatch '--- PASS: TestImageVolumeCimFSAfterVolumeGone ') { throw 'the CimFS image volume tests did not all run and pass' }
+          if ($text -match '--- SKIP') { throw 'a CimFS image volume test was skipped' }
+          foreach ($name in 'TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone', 'TestImageVolumeCimFSWritable', 'TestImageVolumeCimFSWritableAfterVolumeGone') {
+            if ($text -notmatch "--- PASS: $name ") { throw "$name did not run and pass" }
+          }
   linux:
     needs: version
     runs-on: ubuntu-24.04

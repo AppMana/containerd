@@ -417,6 +417,23 @@ func WithIDMapImageVolumeMount(image, imageSubPath, containerPath string, uidMap
 	}
 }
 
+// WithWritableImageVolumeMount mounts image as the writable image volume
+// volumeName of the pod.
+func WithWritableImageVolumeMount(image, volumeName, containerPath string) ContainerOpts {
+	return func(c *runtime.ContainerConfig) {
+		containerPath, _ = filepath.Abs(containerPath)
+		c.Mounts = append(c.Mounts, &runtime.Mount{
+			ContainerPath: containerPath,
+			Image: &runtime.ImageSpec{
+				Image:       image,
+				Annotations: map[string]string{"io.kubernetes.cri.image-volume-name": volumeName},
+			},
+			Readonly:       false,
+			SelinuxRelabel: true,
+		})
+	}
+}
+
 func WithWindowsUsername(username string) ContainerOpts {
 	return func(c *runtime.ContainerConfig) {
 		if c.Windows == nil {
