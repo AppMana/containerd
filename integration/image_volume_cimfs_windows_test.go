@@ -274,6 +274,9 @@ func cmdFails(t *testing.T, cn, command string) {
 	require.Error(t, err, "%s succeeded: %s", command, stdout)
 }
 
+// cimfsBaseFile is a file of the volume image's Nano Server base layer.
+const cimfsBaseFile = `\Windows\System32\drivers\etc\hosts`
+
 // cimfsNotices types dotnet's ThirdPartyNotices.txt, a file of the volume
 // image's top layer that ContainerAdministrator may replace, under the volume
 // at dir; cd takes wildcards, so the command needs no quoted path.
@@ -332,19 +335,36 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	cmdOutput(t, first, `echo new>C:\scratch\new.txt`)
 	cmdOutput(t, first, `mkdir C:\scratch\Resources && echo created>C:\scratch\Resources\run.json`)
 	cmdOutput(t, first, `echo renamed>C:\scratch\notices.tmp && cd /d C:\scratch\Progr* && cd dotnet && move /y C:\scratch\notices.tmp ThirdPartyNotices.txt`)
+
+	// Copy-on-write of a base layer file: the image grants Administrators
+	// full control of it, so ContainerAdministrator may replace it.
+	acl := cmdOutput(t, first, `icacls C:\ro`+cimfsBaseFile)
+	t.Logf("base layer file ACL: %s", acl)
+	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to replace")
+	cmdOutput(t, first, `echo replaced>C:\scratch\base.tmp`)
+	if out, stderr, err := runtimeService.ExecSync(first, []string{"cmd", "/c", `move /y C:\scratch\base.tmp C:\scratch` + cimfsBaseFile}, time.Minute); err != nil {
+		for _, c := range []string{`dir /a C:\scratch\base.tmp`, `dir /a C:\scratch\Windows\System32\drivers\etc`, `dir /a C:\ro\Windows\System32\drivers\etc`, `icacls C:\scratch` + cimfsBaseFile} {
+			o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
+			t.Logf("%s (%v): %s %s", c, cErr, o, e)
+		}
+		t.Fatalf("replace the base layer file: %v: %s %s", err, out, stderr)
+	}
 	cmdOutput(t, first, `echo x>C:\scratch\transient && del C:\scratch\transient`)
 
 	require.Equal(t, "new", cmdOutput(t, second, `type C:\scratch-again\new.txt`))
 	require.Equal(t, "created", cmdOutput(t, second, `type C:\scratch-again\Resources\run.json`))
 	require.Equal(t, "renamed", cmdOutput(t, second, cimfsNotices(`C:\scratch-again`)))
+	require.Equal(t, "replaced", cmdOutput(t, second, `type C:\scratch-again`+cimfsBaseFile))
 	require.Equal(t, `C:\scratch-again\License.txt`, cmdOutput(t, second, `dir /b /s C:\scratch-again\LICENSE.txt`))
 	cmdFails(t, second, `dir /b C:\scratch-again\transient`)
 	cmdFails(t, second, `dir /b C:\scratch-again\notices.tmp`)
+	cmdFails(t, second, `dir /b C:\scratch-again\base.tmp`)
 	for _, dir := range []string{`C:\other`, `C:\ro`} {
 		require.NotEmpty(t, cmdOutput(t, first, `type `+dir+`\License.txt`), dir)
 		require.Contains(t, strings.ToLower(cmdOutput(t, first, `dir /b /s `+dir+`\LICENSE.txt`)), `\program files\dotnet\license.txt`, dir)
 		require.Contains(t, strings.ToLower(cmdOutput(t, first, `dir /b /s `+dir+`\dotnet.exe`)), `\program files\dotnet\dotnet.exe`, dir)
 		require.NotEqual(t, "renamed", cmdOutput(t, first, cimfsNotices(dir)), dir)
+		require.NotEqual(t, "replaced", cmdOutput(t, first, `type `+dir+cimfsBaseFile), dir)
 		cmdFails(t, first, `dir /b `+dir+`\new.txt`)
 		cmdFails(t, first, `dir /b `+dir+`\Resources`)
 	}
@@ -361,6 +381,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	third := run("third", WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`))
 	require.Equal(t, "new", cmdOutput(t, third, `type C:\scratch\new.txt`))
 	require.Equal(t, "renamed", cmdOutput(t, third, cimfsNotices(`C:\scratch`)))
+	require.Equal(t, "replaced", cmdOutput(t, third, `type C:\scratch`+cimfsBaseFile))
 	require.Equal(t, `C:\scratch\License.txt`, cmdOutput(t, third, `dir /b /s C:\scratch\LICENSE.txt`))
 	require.Equal(t, roots[0], cimfsMountRoot(t, third, `C:\scratch`))
 
@@ -380,6 +401,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	require.NoError(t, runtimeService.StartContainer(readerCn))
 	require.NotEmpty(t, cmdOutput(t, readerCn, `type C:\scratch\License.txt`))
 	require.NotEqual(t, "renamed", cmdOutput(t, readerCn, cimfsNotices(`C:\scratch`)))
+	require.NotEqual(t, "replaced", cmdOutput(t, readerCn, `type C:\scratch`+cimfsBaseFile))
 	cmdFails(t, readerCn, `dir /b C:\scratch\new.txt`)
 	require.NotEqual(t, roots[0], cimfsMountRoot(t, readerCn, `C:\scratch`), "pods do not share a writable volume")
 
