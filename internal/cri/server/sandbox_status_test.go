@@ -267,7 +267,7 @@ func TestCheckPodSandboxNetwork(t *testing.T) {
 	}{
 		{
 			desc:        "implemented check failure is returned",
-			checkErr:    errors.New("pod IP is outside current enabled IPPools"),
+			checkErr:    checkVerdict("pod IP is outside current enabled IPPools"),
 			expectError: true,
 			expectCheck: true,
 		},
@@ -278,7 +278,7 @@ func TestCheckPodSandboxNetwork(t *testing.T) {
 		},
 		{
 			desc:     "check can be disabled",
-			checkErr: errors.New("pod IP is outside current enabled IPPools"),
+			checkErr: checkVerdict("pod IP is outside current enabled IPPools"),
 			disable:  true,
 		},
 	} {

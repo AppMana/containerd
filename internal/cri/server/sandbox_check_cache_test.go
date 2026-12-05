@@ -5,7 +5,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,7 +113,7 @@ func TestCheckRelistStormRunsOneCheckPerSandboxPerTTL(t *testing.T) {
 func TestCheckFailureStillSurfacesOnEveryRelist(t *testing.T) {
 	c := newTestCRIService()
 	plugin := newCountingCheckPlugin()
-	plugin.setErr(errors.New("pod IP is outside current enabled IPPools"))
+	plugin.setErr(checkVerdict("pod IP is outside current enabled IPPools"))
 	c.netPlugin[defaultNetworkPlugin] = plugin
 	addReadyCheckSandbox(t, c, "broken")
 
@@ -132,7 +131,7 @@ func TestCheckFailureStillSurfacesOnEveryRelist(t *testing.T) {
 func TestCheckConcurrentCallersShareOneCheck(t *testing.T) {
 	c := newTestCRIService()
 	plugin := newCountingCheckPlugin()
-	plugin.err = errors.New("stale IPv6 address")
+	plugin.err = checkVerdict("stale IPv6 address")
 	plugin.started = make(chan struct{}, 64)
 	plugin.release = make(chan struct{})
 	c.netPlugin[defaultNetworkPlugin] = plugin
@@ -190,7 +189,7 @@ func TestCheckVerdictExpiresAfterTTL(t *testing.T) {
 	addReadyCheckSandbox(t, c, "sb")
 
 	require.Equal(t, runtime.PodSandboxState_SANDBOX_READY, listStates(t, c)["sb"])
-	plugin.setErr(errors.New("pod IP is outside current enabled IPPools"))
+	plugin.setErr(checkVerdict("pod IP is outside current enabled IPPools"))
 	clock.advance(podSandboxNetworkCheckTTL - time.Second)
 	require.Equal(t, runtime.PodSandboxState_SANDBOX_READY, listStates(t, c)["sb"])
 	require.Equal(t, 1, plugin.count("sb"))

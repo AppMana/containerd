@@ -94,7 +94,7 @@ func TestToCRISandbox(t *testing.T) {
 
 func TestListPodSandboxReportsCheckFailureAsNotReady(t *testing.T) {
 	plugin := servertesting.NewFakeCNIPlugin()
-	plugin.CheckErr = errors.New("pod IP is outside current enabled IPPools")
+	plugin.CheckErr = checkVerdict("pod IP is outside current enabled IPPools")
 	c := newTestCRIService()
 	c.netPlugin[defaultNetworkPlugin] = plugin
 
@@ -180,7 +180,7 @@ func TestListPodSandboxDoesNotRequireUnsupportedCheck(t *testing.T) {
 
 func TestListPodSandboxCanDisableCheck(t *testing.T) {
 	plugin := servertesting.NewFakeCNIPlugin()
-	plugin.CheckErr = errors.New("pod IP is outside current enabled IPPools")
+	plugin.CheckErr = checkVerdict("pod IP is outside current enabled IPPools")
 	c := newTestCRIService()
 	c.config.CniConfig = criconfig.CniConfig{
 		NetworkPluginDisableCheckPodStatus: true,
