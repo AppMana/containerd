@@ -274,19 +274,17 @@ func cmdFails(t *testing.T, cn, command string) {
 	require.Error(t, err, "%s succeeded: %s", command, stdout)
 }
 
-// hostRenameControl replaces the base layer file on the scratch at root from
-// the host, without a container's mapping, and logs the result. It is the
-// first change in the file's directory on that scratch.
-func hostRenameControl(t *testing.T, root string) {
+// hostReplaceBaseFile replaces the base layer file on the scratch at root from
+// the host, as the first change in the file's directory on that scratch.
+func hostReplaceBaseFile(t *testing.T, root string) {
 	t.Helper()
-	tmp := filepath.Join(root, "host-control.tmp")
+	tmp := filepath.Join(root, "host-replace.tmp")
 	require.NoError(t, os.WriteFile(tmp, []byte("host"), 0o644))
 	target := filepath.Join(root, cimfsBaseFile)
-	err := os.Rename(tmp, target)
-	t.Logf("control: host rename over the base layer file %s, first change in its directory: %v", target, err)
-	if err != nil {
-		require.NoError(t, os.Remove(tmp))
-	}
+	require.NoError(t, os.Rename(tmp, target), "replace a base layer file first in its directory from the host")
+	b, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "host", string(b))
 }
 
 // cimfsBaseFile is a file of the volume image's Nano Server base layer.
@@ -357,7 +355,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	t.Logf("base layer file ACL: %s", acl)
 	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to replace")
 	cmdOutput(t, first, `echo replaced>C:\scratch\base.tmp`)
-	hostRenameControl(t, cimfsMountRoot(t, first, `C:\other`))
+	hostReplaceBaseFile(t, cimfsMountRoot(t, first, `C:\other`))
 	if out, stderr, err := runtimeService.ExecSync(first, []string{"cmd", "/c", `move /y C:\scratch\base.tmp C:\scratch` + cimfsBaseFile}, time.Minute); err != nil {
 		for _, c := range []string{`dir /a C:\scratch\base.tmp`, `dir /a C:\scratch\Windows\System32\drivers\etc`, `dir /a C:\ro\Windows\System32\drivers\etc`, `icacls C:\scratch` + cimfsBaseFile} {
 			o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
