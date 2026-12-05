@@ -299,11 +299,70 @@ func cimfsNotices(dir string) string {
 	return `cd /d ` + dir + `\Progr* && cd dotnet && type ThirdPartyNotices.txt`
 }
 
+// requireWritableCimFS skips a writable CimFS test on a Windows build where
+// containerd refuses writable CimFS mounts; TestImageVolumeCimFSWritableRefused
+// covers those builds.
+func requireWritableCimFS(t *testing.T) {
+	if b := osversion.Build(); b >= osversion.V25H1Server {
+		t.Skipf("containerd refuses writable CimFS image volumes on Windows build %d", b)
+	}
+}
+
+// TestImageVolumeCimFSWritableRefused checks that a writable image volume on
+// the cimfs snapshotter fails container creation with a clear error on Windows
+// build 26100 and later, where UnionFS over a CIM fails to rename over an
+// image file in a directory the scratch has not copied up, and that the pod
+// leaves nothing behind.
+func TestImageVolumeCimFSWritableRefused(t *testing.T) {
+	if b := osversion.Build(); b < osversion.V25H1Server {
+		t.Skipf("Windows build %d supports writable CimFS image volumes", b)
+	}
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	EnsureImageExists(t, containerImage)
+	EnsureImageExists(t, volumeImage)
+	cfg, err := CRIConfig()
+	require.NoError(t, err)
+
+	sbConfig := PodSandboxConfig("sandbox", "image-volume-cimfs-writable-refused")
+	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
+	require.NoError(t, err)
+	_, err = runtimeService.CreateContainer(sb, ContainerConfig("writer", containerImage,
+		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithWindowsUsername("ContainerAdministrator"),
+		WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch`)), sbConfig)
+	require.ErrorContains(t, err, "writable CimFS mounts are not supported on Windows build 26100 or later")
+
+	reader, err := runtimeService.CreateContainer(sb, ContainerConfig("reader", containerImage,
+		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithImageVolumeMount(volumeImage, "", cimfsImageVolumePath)), sbConfig)
+	require.NoError(t, err, "a read-only image volume still mounts")
+	require.NoError(t, runtimeService.StartContainer(reader))
+	require.NotEmpty(t, cmdOutput(t, reader, `type `+cimfsImageVolumePath+cimfsBaseFile))
+	root := cimfsMountRoot(t, reader, cimfsImageVolumePath)
+	require.NoError(t, runtimeService.StopContainer(reader, 10))
+
+	stopCimfsPod(t, sb, root)
+	_, err = os.Stat(root)
+	require.Error(t, err, "%s is still mounted after the pod stopped", root)
+	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
+	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
+	var leaked []string
+	require.NoError(t, containerdClient.SnapshotService("cimfs").Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		if strings.Contains(info.Name, sb) {
+			leaked = append(leaked, info.Name)
+		}
+		return nil
+	}))
+	require.Empty(t, leaked, "image volume snapshots of the removed pod")
+}
+
 // TestImageVolumeCimFSWritable gives each writable image volume of a pod its
 // own scratch over the image on the cimfs snapshotter: containers of the pod
 // share it, other volumes and pods see the image, and stopping the pod
 // releases every volume and snapshot.
 func TestImageVolumeCimFSWritable(t *testing.T) {
+	requireWritableCimFS(t)
 	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
 	containerImage, volumeImage := cimfsImageVolumeImages(t)
 	EnsureImageExists(t, containerImage)
@@ -462,6 +521,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 // writable image volume lost its UnionFS filter and scratch activation, as
 // after the host restarts.
 func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
+	requireWritableCimFS(t)
 	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
 	containerImage, volumeImage := cimfsImageVolumeImages(t)
 	EnsureImageExists(t, containerImage)
@@ -501,9 +561,9 @@ func TestImageVolumeCimFSWritableAfterVolumeGone(t *testing.T) {
 
 // TestImageVolumeCimFSWritableRemountKeepsDeletes deletes a base layer file as
 // the first change in its directory on a fresh scratch, has CRI mount the same
-// scratch again, and checks that the file stays deleted and that the scratch
-// now carries the record of the paths it hides.
+// scratch again, and checks that the file stays deleted.
 func TestImageVolumeCimFSWritableRemountKeepsDeletes(t *testing.T) {
+	requireWritableCimFS(t)
 	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
 	containerImage, volumeImage := cimfsImageVolumeImages(t)
 	EnsureImageExists(t, containerImage)

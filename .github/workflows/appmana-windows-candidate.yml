@@ -176,9 +176,23 @@ jobs:
           $out
           if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
           $text = $out -join "`n"
-          if ($text -match '--- SKIP') { throw 'a CimFS image volume test was skipped' }
-          foreach ($name in 'TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone', 'TestImageVolumeCimFSWritable', 'TestImageVolumeCimFSWritableAfterVolumeGone', 'TestImageVolumeCimFSWritableRemountKeepsDeletes') {
+          # Windows build 26100 and later refuse writable CimFS image volumes.
+          $writable = 'TestImageVolumeCimFSWritable', 'TestImageVolumeCimFSWritableAfterVolumeGone', 'TestImageVolumeCimFSWritableRemountKeepsDeletes'
+          $refused = 'TestImageVolumeCimFSWritableRefused'
+          if ([Environment]::OSVersion.Version.Build -ge 26100) {
+            $pass = @('TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone', $refused); $skip = $writable
+          } else {
+            $pass = @('TestImageVolumeCimFS', 'TestImageVolumeCimFSAfterVolumeGone') + $writable; $skip = @($refused)
+          }
+          foreach ($name in $pass) {
             if ($text -notmatch "--- PASS: $name ") { throw "$name did not run and pass" }
+          }
+          foreach ($name in $skip) {
+            if ($text -notmatch "--- SKIP: $name ") { throw "$name was expected to skip on build $([Environment]::OSVersion.Version.Build)" }
+          }
+          $skipped = [regex]::Matches($text, '--- SKIP: (\S+)') | ForEach-Object { $_.Groups[1].Value }
+          foreach ($name in $skipped) {
+            if ($skip -notcontains $name) { throw "$name was skipped" }
           }
   linux:
     needs: version
