@@ -28,6 +28,8 @@ import (
 
 	"github.com/Microsoft/go-winio/pkg/bindfilter"
 	"github.com/Microsoft/hcsshim"
+	ocicim "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
+	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"golang.org/x/sys/windows"
 )
@@ -36,6 +38,9 @@ const sourceStreamName = "containerd.io-source"
 
 // Mount to the provided target.
 func (m *Mount) mount(target string) (retErr error) {
+	if m.Type == CimFSMountType {
+		return m.mountCim(target)
+	}
 	if m.Type != "windows-layer" {
 		return fmt.Errorf("invalid windows mount type: '%s'", m.Type)
 	}
@@ -108,6 +113,36 @@ func (m *Mount) mount(target string) (retErr error) {
 	return nil
 }
 
+// mountCim mounts the merged contents of a CimFS snapshot's parent layers
+// read-only. The contents are not bound into target, which only records the
+// mount: Root returns the directory that holds them.
+func (m *Mount) mountCim(target string) error {
+	if !m.ReadOnly() {
+		return fmt.Errorf("writable %s host mounts: %w", CimFSMountType, errdefs.ErrNotImplemented)
+	}
+	parentCimPaths, err := GetParentCimPaths(m)
+	if err != nil {
+		return err
+	}
+	if len(parentCimPaths) == 0 {
+		return fmt.Errorf("%s mount of %s has no parent layer CIMs", CimFSMountType, m.Source)
+	}
+	if _, err := ocicim.MountReadOnly(context.TODO(), parentCimPaths[0], target); err != nil {
+		return fmt.Errorf("failed to mount layer CIM %s: %w", parentCimPaths[0], err)
+	}
+	return nil
+}
+
+// Root returns the directory holding the contents mounted at target. That is
+// target itself, except for CimFS mounts.
+func Root(target string) (string, error) {
+	root, err := ocicim.Root(target)
+	if errors.Is(err, ocicim.ErrNotCimMount) {
+		return target, nil
+	}
+	return root, err
+}
+
 // ParentLayerPathsFlag is the options flag used to represent the JSON encoded
 // list of parent layers required to use the layer
 const ParentLayerPathsFlag = "parentLayerPaths="
@@ -129,6 +164,11 @@ func (m *Mount) GetParentPaths() ([]string, error) {
 // Unmount the mount at the provided path
 func Unmount(mount string, flags int) error {
 	mount = filepath.Clean(mount)
+	if err := ocicim.Unmount(context.TODO(), mount); err == nil {
+		return nil
+	} else if !errors.Is(err, ocicim.ErrNotCimMount) {
+		return fmt.Errorf("failed to unmount layer CIM at %s: %w", mount, err)
+	}
 	adsFile := mount + ":" + sourceStreamName
 	var layerPath string
 

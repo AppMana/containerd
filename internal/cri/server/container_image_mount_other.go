@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 /*
    Copyright The containerd Authors.
@@ -48,4 +48,14 @@ func ensureImageVolumeMounted(target string) (bool, error) {
 
 func (c *criService) getImageVolumeSnapshotOpts(ctx context.Context, mount *runtime.Mount) ([]snapshots.Opt, error) {
 	return nil, nil
+}
+
+// imageVolumeMountOptions is no-op on this platform.
+func imageVolumeMountOptions(mounts []mount.Mount, readOnly bool) []mount.Mount {
+	return mounts
+}
+
+// imageVolumeRoot is the mount target on this platform.
+func imageVolumeRoot(target string) (string, error) {
+	return target, nil
 }

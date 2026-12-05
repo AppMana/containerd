@@ -177,6 +177,7 @@ func (c *criService) mutateImageMount(
 		}
 
 		mounts = addVolatileOptionOnImageVolumeMount(mounts)
+		mounts = imageVolumeMountOptions(mounts, extraMount.GetReadonly())
 
 		if err := mount.All(mounts, target); err != nil {
 			if unmountErr := mount.UnmountAll(target, 0); unmountErr != nil {
@@ -186,6 +187,10 @@ func (c *criService) mutateImageMount(
 		}
 	}
 
+	target, err = imageVolumeRoot(target)
+	if err != nil {
+		return fmt.Errorf("failed to find the root of image volume %q: %w", ref, err)
+	}
 	if imageSubPath := extraMount.GetImageSubPath(); imageSubPath != "" {
 		mountPoint, err := ensureImageSubPath(target, imageSubPath)
 		if err != nil {

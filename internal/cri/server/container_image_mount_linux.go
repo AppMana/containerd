@@ -106,3 +106,14 @@ func (c *criService) getImageVolumeSnapshotOpts(ctx context.Context, mount *runt
 		containerd.WithRemapperLabels(0, uids[0].HostID, 0, gids[0].HostID, uids[0].Size),
 	}, nil
 }
+
+// imageVolumeMountOptions is no-op on Linux: the runtime bind mounts the
+// volume read-only.
+func imageVolumeMountOptions(mounts []mount.Mount, readOnly bool) []mount.Mount {
+	return mounts
+}
+
+// imageVolumeRoot is the mount target on Linux.
+func imageVolumeRoot(target string) (string, error) {
+	return target, nil
+}
