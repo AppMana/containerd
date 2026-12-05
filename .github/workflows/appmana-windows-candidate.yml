@@ -83,6 +83,11 @@ jobs:
           $compressionArgs = @('-test.v', '-test.run', 'TestCmdStreamDecoderReadsLargeInput', '-test.timeout', '5m')
           & .\compression.test.exe @compressionArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mountOut = & .\mount.test.exe -test.v -test.run '^TestWritableCimFSSupported$' -test.timeout 5m 2>&1
+          $code = $LASTEXITCODE
+          $mountOut
+          if ($code -ne 0) { exit $code }
+          if (($mountOut -join "`n") -notmatch '--- PASS: TestWritableCimFSSupported ') { throw 'TestWritableCimFSSupported did not run and pass' }
           foreach ($t in @(
               @{exe='cimfs-diff.test.exe'; run='TestCimDiff'},
               @{exe='cimfs-snapshotter.test.exe'; run='TestCimFSSnapshotter'})) {

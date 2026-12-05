@@ -28,6 +28,7 @@ import (
 
 	"github.com/Microsoft/go-winio/pkg/bindfilter"
 	"github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/osversion"
 	ocicim "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
 	"github.com/containerd/log"
 	"golang.org/x/sys/windows"
@@ -130,8 +131,23 @@ func (m *Mount) mountCim(target string) error {
 		}
 		return nil
 	}
+	if err := writableCimFSSupported(osversion.Build()); err != nil {
+		return err
+	}
 	if _, err := ocicim.MountScratch(context.TODO(), m.Source, parentCimPaths[0], target); err != nil {
 		return fmt.Errorf("failed to mount scratch %s over layer CIM %s: %w", m.Source, parentCimPaths[0], err)
+	}
+	return nil
+}
+
+// ErrWritableCimFSUnsupported is returned for a writable CimFS mount on a
+// Windows build whose UnionFS over a CIM cannot rename over an image file in
+// a directory the scratch has not copied up.
+var ErrWritableCimFSUnsupported = errors.New("writable CimFS mounts are not supported on Windows build 26100 or later")
+
+func writableCimFSSupported(build uint16) error {
+	if build >= osversion.V25H1Server {
+		return fmt.Errorf("%w: this host runs build %d, where renaming over an image file in a directory the scratch has not copied up fails", ErrWritableCimFSUnsupported, build)
 	}
 	return nil
 }
