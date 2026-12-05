@@ -20,6 +20,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +67,31 @@ func startCimfsImageVolumeContainer(t *testing.T, sb string, sbConfig *runtime.P
 	require.NoError(t, err)
 	require.NoError(t, runtimeService.StartContainer(cn))
 
+	status, err := runtimeService.ContainerStatus(cn)
+	require.NoError(t, err)
+	var root string
+	for _, m := range status.GetMounts() {
+		if strings.EqualFold(m.GetContainerPath(), cimfsImageVolumePath) {
+			root = m.GetHostPath()
+		}
+	}
+	listing, listErr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c", "dir /a " + cimfsImageVolumePath}, time.Minute)
+	t.Logf("in the container, dir %s (%v): %s %s", cimfsImageVolumePath, err, listing, listErr)
+	hostEntries, err := os.ReadDir(root)
+	var hostNames []string
+	for _, e := range hostEntries {
+		hostNames = append(hostNames, e.Name())
+	}
+	t.Logf("on the host, %s (%v): %v", root, err, hostNames)
+	if c, err := GetContainer(cn); err == nil {
+		var spec struct {
+			Mounts []struct{ Source, Destination string } `json:"mounts"`
+		}
+		if err := json.Unmarshal(c.Spec.GetValue(), &spec); err == nil {
+			t.Logf("spec mounts: %+v", spec.Mounts)
+		}
+	}
+
 	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c",
 		`if exist "` + cimfsImageVolumePath + `\Program Files\dotnet\dotnet.exe" echo top-layer& if exist "` + cimfsImageVolumePath + `\License.txt" echo base-layer`},
 		time.Minute)
@@ -76,14 +102,6 @@ func startCimfsImageVolumeContainer(t *testing.T, sb string, sbConfig *runtime.P
 	_, _, err = runtimeService.ExecSync(cn, []string{"cmd", "/c", `echo x>` + cimfsImageVolumePath + `\written.txt`}, time.Minute)
 	require.Error(t, err, "a write to the read-only image volume succeeded")
 
-	status, err := runtimeService.ContainerStatus(cn)
-	require.NoError(t, err)
-	var root string
-	for _, m := range status.GetMounts() {
-		if strings.EqualFold(m.GetContainerPath(), cimfsImageVolumePath) {
-			root = m.GetHostPath()
-		}
-	}
 	require.True(t, strings.HasPrefix(root, `\\?\Volume{`), "image volume host path %q is not a mounted CIM volume", root)
 	_, err = os.Stat(root)
 	require.NoError(t, err)
