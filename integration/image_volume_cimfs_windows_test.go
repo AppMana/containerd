@@ -274,6 +274,37 @@ func cmdFails(t *testing.T, cn, command string) {
 	require.Error(t, err, "%s succeeded: %s", command, stdout)
 }
 
+// hostRenameControl replaces, from the host and without a container's
+// mapping, a base layer file in a directory of the scratch at root that no
+// one has written to, and logs the result.
+func hostRenameControl(t *testing.T, root string) {
+	t.Helper()
+	dirs, err := os.ReadDir(filepath.Join(root, "Windows", "System32"))
+	require.NoError(t, err)
+	for _, d := range dirs {
+		if !d.IsDir() || strings.EqualFold(d.Name(), "drivers") {
+			continue
+		}
+		dir := filepath.Join(root, "Windows", "System32", d.Name())
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if !f.Type().IsRegular() {
+				continue
+			}
+			tmp := filepath.Join(root, "host-control.tmp")
+			require.NoError(t, os.WriteFile(tmp, []byte("host"), 0o644))
+			target := filepath.Join(dir, f.Name())
+			err := os.Rename(tmp, target)
+			t.Logf("control: host rename over untouched base layer file %s: %v", target, err)
+			return
+		}
+	}
+	t.Log("control: no untouched base layer file found for the host rename")
+}
+
 // cimfsBaseFile is a file of the volume image's Nano Server base layer.
 const cimfsBaseFile = `\Windows\System32\drivers\etc\hosts`
 
@@ -342,16 +373,7 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	t.Logf("base layer file ACL: %s", acl)
 	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to replace")
 	cmdOutput(t, first, `echo replaced>C:\scratch\base.tmp`)
-	for _, c := range []string{
-		`echo replaced>C:\control.tmp && move /y C:\control.tmp C:` + cimfsBaseFile + ` && type C:` + cimfsBaseFile,
-		`echo copied>C:\scratch\copy.tmp && copy /y C:\scratch\copy.tmp C:\scratch\Windows\System32\drivers\etc\protocol && type C:\scratch\Windows\System32\drivers\etc\protocol`,
-		`echo moved>C:\scratch\networks.tmp && move /y C:\scratch\networks.tmp C:\scratch\Windows\System32\drivers\etc\networks && type C:\scratch\Windows\System32\drivers\etc\networks`,
-		`fsutil hardlink list C:\ro` + cimfsBaseFile,
-		`fsutil hardlink list C:` + cimfsBaseFile,
-	} {
-		o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
-		t.Logf("control %s (%v): %s %s", c, cErr, o, e)
-	}
+	hostRenameControl(t, cimfsMountRoot(t, first, `C:\scratch`))
 	if out, stderr, err := runtimeService.ExecSync(first, []string{"cmd", "/c", `move /y C:\scratch\base.tmp C:\scratch` + cimfsBaseFile}, time.Minute); err != nil {
 		for _, c := range []string{`dir /a C:\scratch\base.tmp`, `dir /a C:\scratch\Windows\System32\drivers\etc`, `dir /a C:\ro\Windows\System32\drivers\etc`, `icacls C:\scratch` + cimfsBaseFile} {
 			o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
@@ -426,25 +448,30 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 			lingering = append(lingering, root)
 		}
 	}
-	if len(lingering) > 0 {
-		t.Logf("still reachable after the pod stopped, while the reader pod runs: %v", lingering)
-		require.NoError(t, stopCimfsPodLogged(t, reader))
-		for _, root := range lingering {
-			_, err := os.Stat(root)
-			t.Logf("after the reader pod stopped, %s: %v", root, err)
-		}
+	// CimFS mounts a CIM once and counts its users: the read-only volume's
+	// CIM stays while the reader pod's scratch sits on the same CIM.
+	require.Subset(t, roots[2:], lingering, "scratch volumes of the stopped pod still mounted")
+	t.Logf("shared with the running reader pod: %v", lingering)
+	require.NoError(t, stopCimfsPodLogged(t, reader))
+	for _, root := range roots {
+		_, err := os.Stat(root)
+		require.Error(t, err, "%s is still mounted after the last pod using it stopped", root)
 	}
-	require.Empty(t, lingering, "volumes of the stopped pod still mounted")
-	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
-	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
+	removed := []string{sb, reader}
+	for _, id := range removed {
+		_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", id))
+		require.True(t, os.IsNotExist(err), "image volume directory of a removed pod: %v", err)
+	}
 	var leaked []string
 	require.NoError(t, containerdClient.SnapshotService("cimfs").Walk(ctx, func(_ context.Context, info snapshots.Info) error {
-		if strings.Contains(info.Name, sb) {
-			leaked = append(leaked, info.Name)
+		for _, id := range removed {
+			if strings.Contains(info.Name, id) {
+				leaked = append(leaked, info.Name)
+			}
 		}
 		return nil
 	}))
-	require.Empty(t, leaked, "image volume snapshots of the removed pod")
+	require.Empty(t, leaked, "image volume snapshots of the removed pods")
 }
 
 // TestImageVolumeCimFSWritableAfterVolumeGone stops and removes a pod whose
