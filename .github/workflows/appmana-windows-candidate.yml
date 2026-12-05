@@ -83,7 +83,8 @@ jobs:
           $compressionArgs = @('-test.v', '-test.run', 'TestCmdStreamDecoderReadsLargeInput', '-test.timeout', '5m')
           & .\compression.test.exe @compressionArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $mountOut = & .\mount.test.exe -test.v -test.run '^TestWritableCimFSSupported$' -test.timeout 5m 2>&1
+          $mountArgs = @('-test.v', '-test.run', '^TestWritableCimFSSupported$', '-test.timeout', '5m')
+          $mountOut = & .\mount.test.exe @mountArgs 2>&1
           $code = $LASTEXITCODE
           $mountOut
           if ($code -ne 0) { exit $code }
