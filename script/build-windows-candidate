@@ -32,12 +32,13 @@ go test -mod=vendor -c -o "$output/cri-server.test.exe" ./internal/cri/server
 go test -mod=vendor -c -o "$output/cimfs-diff.test.exe" ./plugins/diff/windows
 go test -mod=vendor -c -o "$output/cimfs-snapshotter.test.exe" ./plugins/snapshots/windows
 go test -mod=vendor -c -o "$output/compression.test.exe" ./pkg/archive/compression
+go test -mod=vendor -c -o "$output/cri-integration.test.exe" ./integration
 archive="containerd-${version#v}-windows-amd64.tar.gz"
 tar -czf "$output/$archive" -C "$output/package" bin
 go version -m "$output/package/bin/containerd.exe" "$output/package/bin/containerd-shim-runhcs-v1.exe" > "$output/build-metadata.txt"
 (
   cd "$output"
-  sha256sum "$archive" cri-server.test.exe cimfs-diff.test.exe cimfs-snapshotter.test.exe compression.test.exe package/bin/*.exe > SHA256SUMS
+  sha256sum "$archive" cri-server.test.exe cimfs-diff.test.exe cimfs-snapshotter.test.exe compression.test.exe cri-integration.test.exe package/bin/*.exe > SHA256SUMS
   printf 'containerd=%s\nrevision=%s\nrunhcs=%s\nhcsshim_library=%s\n' "$version" "$revision" "$shim_version" "$library_version" > provenance.txt
 )
 printf '%s\n' "$output/$archive"

@@ -93,6 +93,76 @@ jobs:
             if ($code -ne 0) { exit $code }
             if ($out -match '--- SKIP') { throw "$($t.exe) skipped CimFS tests on this runner" }
           }
+  cimfs-image-volume:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-runtime-${{ github.sha }}
+          path: candidate
+      - name: Install the candidate and the nat CNI plugin
+        shell: pwsh
+        env:
+          WINCNI_VERSION: v0.3.3
+          WINCNI_SHA256: 12ce767c9bc5b8088021339bedd119a85d40bc2e18df5c55ca629b1ef4d346c5
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location candidate
+          foreach ($line in Get-Content SHA256SUMS) {
+            $parts = $line -split '\s+', 2
+            if ((Get-FileHash $parts[1] -Algorithm SHA256).Hash.ToLowerInvariant() -ne $parts[0]) { throw "Digest mismatch: $($parts[1])" }
+          }
+          $root = 'C:\Program Files\containerd'
+          New-Item -ItemType Directory -Force "$root\cni\bin", "$root\cni\conf" | Out-Null
+          Copy-Item package\bin\*.exe $root
+          $zip = "$env:RUNNER_TEMP\wincni.zip"
+          gh release download $env:WINCNI_VERSION -R microsoft/windows-container-networking -p "windows-container-networking-cni-amd64-$env:WINCNI_VERSION.zip" -O $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:WINCNI_SHA256) { throw 'windows-container-networking digest mismatch' }
+          Expand-Archive $zip "$root\cni\bin"
+          $nat = Get-NetIPAddress -InterfaceAlias 'vEthernet (nat)' -AddressFamily IPv4
+          $ip = ([IPAddress]$nat.IPAddress).GetAddressBytes()
+          $net = (0..3 | ForEach-Object { $m = [Math]::Max(0, [Math]::Min(8, $nat.PrefixLength - 8 * $_)); $ip[$_] -band (256 - [int][Math]::Pow(2, 8 - $m)) }) -join '.'
+          @{cniVersion='0.2.0'; name='nat'; type='nat'; master='Ethernet'
+            ipam=@{subnet="$net/$($nat.PrefixLength)"; routes=@(@{GW=$nat.IPAddress})}
+            capabilities=@{portMappings=$true; dns=$true}} | ConvertTo-Json -Depth 5 | Set-Content "$root\cni\conf\0-containerd-nat.conf"
+          Get-Content "$root\cni\conf\0-containerd-nat.conf"
+      - name: Configure the cimfs snapshotter as production does
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\Program Files\containerd'
+          $content = (& "$root\containerd.exe" config default) -join "`n"
+          $content = $content -replace "snapshotter = 'windows'", "snapshotter = 'cimfs'"
+          $content = $content -replace "differ = 'walking'", "differ = 'cimfs'"
+          $content = $content -replace "(\[plugins\.'io\.containerd\.service\.v1\.diff-service'\]\s+default = )\['windows', 'windows-lcow'\]", "`$1['windows', 'windows-lcow', 'cimfs']"
+          $content = $content -replace 'max_concurrent_unpacks = 1', ("max_concurrent_unpacks = 1`n`n            [[plugins.'io.containerd.transfer.v1.local'.unpack_config]]`n              platform = 'windows/amd64'`n              snapshotter = 'cimfs'`n              differ = 'cimfs'")
+          if ($content -notmatch "snapshotter = 'cimfs'" -or $content -notmatch "'windows-lcow', 'cimfs'\]") { throw 'cimfs configuration was not applied' }
+          [IO.File]::WriteAllText("$root\config.toml", $content, [Text.UTF8Encoding]::new($false))
+      - name: Read-only image volume on cimfs through container and pod restarts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\Program Files\containerd'
+          $log = "$env:RUNNER_TEMP\containerd.log"
+          $p = Start-Process "$root\containerd.exe" -ArgumentList '--config', "`"$root\config.toml`"", '--log-level', 'debug' -RedirectStandardError $log -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddMinutes(2)
+          while (-not (Test-Path '\\.\pipe\containerd-containerd')) {
+            if ($p.HasExited -or (Get-Date) -gt $deadline) { Get-Content $log; throw 'containerd did not start' }
+            Start-Sleep -Milliseconds 500
+          }
+          $testArgs = @('-test.v', '-test.run', '^TestImageVolumeCimFS$', '-test.timeout', '30m',
+            '--cri-endpoint=npipe://./pipe/containerd-containerd', "--containerd-bin=$root\containerd.exe")
+          $out = & .\candidate\cri-integration.test.exe @testArgs 2>&1
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
+          if ($out -match '--- SKIP' -or $out -notmatch '--- PASS: TestImageVolumeCimFS') { throw 'TestImageVolumeCimFS did not run and pass' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
