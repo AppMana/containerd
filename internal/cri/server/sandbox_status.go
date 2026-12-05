@@ -206,9 +206,10 @@ func netNSClosed(ctx context.Context, n *netns.NetNS) (bool, error) {
 		closed bool
 		err    error
 	}
+	query := sandboxNetNSClosed
 	done := make(chan result, 1)
 	go func() {
-		closed, err := sandboxNetNSClosed(n)
+		closed, err := query(n)
 		done <- result{closed, err}
 	}()
 	select {
