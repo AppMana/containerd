@@ -342,6 +342,16 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	t.Logf("base layer file ACL: %s", acl)
 	require.Regexp(t, `BUILTIN\\Administrators:(\(I\))?\(F\)`, acl, "the base layer file is not Administrators' to replace")
 	cmdOutput(t, first, `echo replaced>C:\scratch\base.tmp`)
+	for _, c := range []string{
+		`echo replaced>C:\control.tmp && move /y C:\control.tmp C:` + cimfsBaseFile + ` && type C:` + cimfsBaseFile,
+		`echo copied>C:\scratch\copy.tmp && copy /y C:\scratch\copy.tmp C:\scratch\Windows\System32\drivers\etc\protocol && type C:\scratch\Windows\System32\drivers\etc\protocol`,
+		`echo moved>C:\scratch\networks.tmp && move /y C:\scratch\networks.tmp C:\scratch\Windows\System32\drivers\etc\networks && type C:\scratch\Windows\System32\drivers\etc\networks`,
+		`fsutil hardlink list C:\ro` + cimfsBaseFile,
+		`fsutil hardlink list C:` + cimfsBaseFile,
+	} {
+		o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
+		t.Logf("control %s (%v): %s %s", c, cErr, o, e)
+	}
 	if out, stderr, err := runtimeService.ExecSync(first, []string{"cmd", "/c", `move /y C:\scratch\base.tmp C:\scratch` + cimfsBaseFile}, time.Minute); err != nil {
 		for _, c := range []string{`dir /a C:\scratch\base.tmp`, `dir /a C:\scratch\Windows\System32\drivers\etc`, `dir /a C:\ro\Windows\System32\drivers\etc`, `icacls C:\scratch` + cimfsBaseFile} {
 			o, e, cErr := runtimeService.ExecSync(first, []string{"cmd", "/c", c}, time.Minute)
@@ -410,10 +420,21 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	require.NoError(t, runtimeService.StopContainer(third, 10))
 	stopped = true
 	stopCimfsPod(t, sb, roots[:2]...)
+	var lingering []string
 	for _, root := range roots {
-		_, err := os.Stat(root)
-		require.Error(t, err, "%s is still mounted", root)
+		if _, err := os.Stat(root); err == nil {
+			lingering = append(lingering, root)
+		}
 	}
+	if len(lingering) > 0 {
+		t.Logf("still reachable after the pod stopped, while the reader pod runs: %v", lingering)
+		require.NoError(t, stopCimfsPodLogged(t, reader))
+		for _, root := range lingering {
+			_, err := os.Stat(root)
+			t.Logf("after the reader pod stopped, %s: %v", root, err)
+		}
+	}
+	require.Empty(t, lingering, "volumes of the stopped pod still mounted")
 	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
 	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
 	var leaked []string
