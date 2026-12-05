@@ -29,7 +29,6 @@ import (
 	"github.com/Microsoft/go-winio/pkg/bindfilter"
 	"github.com/Microsoft/hcsshim"
 	ocicim "github.com/Microsoft/hcsshim/pkg/ociwclayer/cim"
-	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"golang.org/x/sys/windows"
 )
@@ -113,13 +112,11 @@ func (m *Mount) mount(target string) (retErr error) {
 	return nil
 }
 
-// mountCim mounts the merged contents of a CimFS snapshot's parent layers
-// read-only. The contents are not bound into target, which only records the
+// mountCim mounts the merged contents of a CimFS snapshot's parent layers,
+// read-only, or with the snapshot's scratch layer merged over them by
+// UnionFS. The contents are not bound into target, which only records the
 // mount: Root returns the directory that holds them.
 func (m *Mount) mountCim(target string) error {
-	if !m.ReadOnly() {
-		return fmt.Errorf("writable %s host mounts: %w", CimFSMountType, errdefs.ErrNotImplemented)
-	}
 	parentCimPaths, err := GetParentCimPaths(m)
 	if err != nil {
 		return err
@@ -127,8 +124,14 @@ func (m *Mount) mountCim(target string) error {
 	if len(parentCimPaths) == 0 {
 		return fmt.Errorf("%s mount of %s has no parent layer CIMs", CimFSMountType, m.Source)
 	}
-	if _, err := ocicim.MountReadOnly(context.TODO(), parentCimPaths[0], target); err != nil {
-		return fmt.Errorf("failed to mount layer CIM %s: %w", parentCimPaths[0], err)
+	if m.ReadOnly() {
+		if _, err := ocicim.MountReadOnly(context.TODO(), parentCimPaths[0], target); err != nil {
+			return fmt.Errorf("failed to mount layer CIM %s: %w", parentCimPaths[0], err)
+		}
+		return nil
+	}
+	if _, err := ocicim.MountScratch(context.TODO(), m.Source, parentCimPaths[0], target); err != nil {
+		return fmt.Errorf("failed to mount scratch %s over layer CIM %s: %w", m.Source, parentCimPaths[0], err)
 	}
 	return nil
 }
