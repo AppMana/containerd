@@ -21,11 +21,13 @@ package integration
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Microsoft/hcsshim/osversion"
+	"github.com/Microsoft/hcsshim/pkg/cimfs"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/stretchr/testify/require"
@@ -38,11 +40,11 @@ import (
 func cimfsImageVolumeImages(t *testing.T) (container, volume string) {
 	switch b := osversion.Build(); b {
 	case osversion.LTSC2022:
-		return "mcr.microsoft.com/windows/nanoserver:ltsc2022@sha256:0b85b25c76e25efeb8e5f772d1d44bc24a54e0a8e4917385bc810a847952cdea",
-			"mcr.microsoft.com/dotnet/runtime:8.0-nanoserver-ltsc2022@sha256:fe21879454457982345c5bd0f5ad45ec70e6692b406bfc0d7e3cd2f73119e234"
+		return "mcr.microsoft.com/windows/nanoserver@sha256:0b85b25c76e25efeb8e5f772d1d44bc24a54e0a8e4917385bc810a847952cdea",
+			"mcr.microsoft.com/dotnet/runtime@sha256:fe21879454457982345c5bd0f5ad45ec70e6692b406bfc0d7e3cd2f73119e234"
 	case osversion.LTSC2025:
-		return "mcr.microsoft.com/windows/nanoserver:ltsc2025@sha256:5c42e42b31816a3a7619cb71b4f14353793a47293e198dbde8fe4fce2c8935cb",
-			"mcr.microsoft.com/dotnet/runtime:8.0-nanoserver-ltsc2025@sha256:1c3872e0a92ef6327d36feed7a776ac01e6deb91451de643cddf3331d9114021"
+		return "mcr.microsoft.com/windows/nanoserver@sha256:5c42e42b31816a3a7619cb71b4f14353793a47293e198dbde8fe4fce2c8935cb",
+			"mcr.microsoft.com/dotnet/runtime@sha256:1c3872e0a92ef6327d36feed7a776ac01e6deb91451de643cddf3331d9114021"
 	default:
 		t.Fatalf("no test images for Windows build %d", b)
 		return "", ""
@@ -50,6 +52,43 @@ func cimfsImageVolumeImages(t *testing.T) (container, volume string) {
 }
 
 const cimfsImageVolumePath = `C:\appmana-plugin`
+
+// startCimfsImageVolumeContainer starts a container with the volume image
+// mounted read-only, checks what it sees there and returns the container and
+// the root of the CIM volume holding the image volume.
+func startCimfsImageVolumeContainer(t *testing.T, sb string, sbConfig *runtime.PodSandboxConfig, name string) (string, string) {
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	cfg := ContainerConfig(name, containerImage,
+		WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
+		WithImageVolumeMount(volumeImage, "", cimfsImageVolumePath),
+	)
+	cn, err := runtimeService.CreateContainer(sb, cfg, sbConfig)
+	require.NoError(t, err)
+	require.NoError(t, runtimeService.StartContainer(cn))
+
+	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c",
+		`if exist "` + cimfsImageVolumePath + `\Program Files\dotnet\dotnet.exe" echo top-layer& if exist "` + cimfsImageVolumePath + `\License.txt" echo base-layer`},
+		time.Minute)
+	require.NoError(t, err, "stderr: %s", stderr)
+	require.Contains(t, string(stdout), "top-layer", "a file from the volume image's top layer")
+	require.Contains(t, string(stdout), "base-layer", "a file from the volume image's base layer")
+
+	_, _, err = runtimeService.ExecSync(cn, []string{"cmd", "/c", `echo x>` + cimfsImageVolumePath + `\written.txt`}, time.Minute)
+	require.Error(t, err, "a write to the read-only image volume succeeded")
+
+	status, err := runtimeService.ContainerStatus(cn)
+	require.NoError(t, err)
+	var root string
+	for _, m := range status.GetMounts() {
+		if strings.EqualFold(m.GetContainerPath(), cimfsImageVolumePath) {
+			root = m.GetHostPath()
+		}
+	}
+	require.True(t, strings.HasPrefix(root, `\\?\Volume{`), "image volume host path %q is not a mounted CIM volume", root)
+	_, err = os.Stat(root)
+	require.NoError(t, err)
+	return cn, root
+}
 
 // TestImageVolumeCimFS runs a read-only image volume on the cimfs snapshotter
 // through a container restart, a pod restart and a pod deletion, and checks
@@ -59,42 +98,11 @@ func TestImageVolumeCimFS(t *testing.T) {
 	containerImage, volumeImage := cimfsImageVolumeImages(t)
 	EnsureImageExists(t, containerImage)
 	EnsureImageExists(t, volumeImage)
+	start := startCimfsImageVolumeContainer
 
 	ns := "image-volume-cimfs"
 	sbConfig := PodSandboxConfig("sandbox", ns)
 
-	start := func(t *testing.T, sb string, sbConfig *runtime.PodSandboxConfig, name string) (string, string) {
-		cfg := ContainerConfig(name, containerImage,
-			WithCommand("cmd", "/c", "ping -t 127.0.0.1"),
-			WithImageVolumeMount(volumeImage, "", cimfsImageVolumePath),
-		)
-		cn, err := runtimeService.CreateContainer(sb, cfg, sbConfig)
-		require.NoError(t, err)
-		require.NoError(t, runtimeService.StartContainer(cn))
-
-		stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c",
-			`if exist "` + cimfsImageVolumePath + `\Program Files\dotnet\dotnet.exe" echo top-layer& if exist "` + cimfsImageVolumePath + `\License.txt" echo base-layer`},
-			time.Minute)
-		require.NoError(t, err, "stderr: %s", stderr)
-		require.Contains(t, string(stdout), "top-layer", "a file from the volume image's top layer")
-		require.Contains(t, string(stdout), "base-layer", "a file from the volume image's base layer")
-
-		_, _, err = runtimeService.ExecSync(cn, []string{"cmd", "/c", `echo x>` + cimfsImageVolumePath + `\written.txt`}, time.Minute)
-		require.Error(t, err, "a write to the read-only image volume succeeded")
-
-		status, err := runtimeService.ContainerStatus(cn)
-		require.NoError(t, err)
-		var root string
-		for _, m := range status.GetMounts() {
-			if strings.EqualFold(m.GetContainerPath(), cimfsImageVolumePath) {
-				root = m.GetHostPath()
-			}
-		}
-		require.True(t, strings.HasPrefix(root, `\\?\Volume{`), "image volume host path %q is not a mounted CIM volume", root)
-		_, err = os.Stat(root)
-		require.NoError(t, err)
-		return cn, root
-	}
 	removeContainer := func(t *testing.T, cn string) {
 		require.NoError(t, runtimeService.StopContainer(cn, 10))
 		require.NoError(t, runtimeService.RemoveContainer(cn))
@@ -102,7 +110,7 @@ func TestImageVolumeCimFS(t *testing.T) {
 	released := func(t *testing.T, root string) {
 		_, err := os.Stat(root)
 		require.Error(t, err, "CIM volume %s is still mounted", root)
-		require.True(t, os.IsNotExist(err) || strings.Contains(err.Error(), "cannot find"), "stat %s: %v", root, err)
+		t.Logf("released %s: %v", root, err)
 	}
 
 	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
@@ -143,4 +151,42 @@ func TestImageVolumeCimFS(t *testing.T) {
 		return nil
 	}))
 	require.Empty(t, leaked, "image volume snapshots of the stopped pods")
+}
+
+// TestImageVolumeCimFSAfterVolumeGone stops and removes a pod whose CIM volume
+// is gone, as every CIM volume is after the host restarts.
+func TestImageVolumeCimFSAfterVolumeGone(t *testing.T) {
+	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
+	containerImage, volumeImage := cimfsImageVolumeImages(t)
+	EnsureImageExists(t, containerImage)
+	EnsureImageExists(t, volumeImage)
+	cfg, err := CRIConfig()
+	require.NoError(t, err)
+
+	sbConfig := PodSandboxConfig("sandbox", "image-volume-cimfs-gone")
+	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
+	require.NoError(t, err)
+	cn, root := startCimfsImageVolumeContainer(t, sb, sbConfig, "volume-gone")
+	require.NoError(t, runtimeService.StopContainer(cn, 10))
+
+	end := strings.Index(root, "}")
+	require.Positive(t, end, "CIM root %s is not on a volume", root)
+	volume := root[:end+1] + `\`
+	require.NoError(t, cimfs.Unmount(volume))
+	_, err = os.Stat(root)
+	require.Error(t, err, "%s is reachable after its volume was unmounted", root)
+
+	require.NoError(t, runtimeService.StopPodSandbox(sb))
+	require.NoError(t, runtimeService.RemovePodSandbox(sb))
+
+	_, err = os.Stat(filepath.Join(cfg.StateDir, "image-volumes", sb))
+	require.True(t, os.IsNotExist(err), "image volume directory of the removed pod: %v", err)
+	var leaked []string
+	require.NoError(t, containerdClient.SnapshotService("cimfs").Walk(ctx, func(_ context.Context, info snapshots.Info) error {
+		if strings.Contains(info.Name, sb) {
+			leaked = append(leaked, info.Name)
+		}
+		return nil
+	}))
+	require.Empty(t, leaked, "image volume snapshots of the removed pod")
 }

@@ -77,7 +77,7 @@ jobs:
           }
           & .\package\bin\containerd.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $testArgs = @('-test.v', '-test.run', 'TestCheck|TestListPodSandbox.*Check|Test.*SandboxName|TestPodSandboxStatus', '-test.timeout', '5m')
+          $testArgs = @('-test.v', '-test.run', 'TestCheck|TestListPodSandbox.*Check|Test.*SandboxName|TestPodSandboxStatus|TestImageVolumeMountOptions', '-test.timeout', '5m')
           & .\cri-server.test.exe @testArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $compressionArgs = @('-test.v', '-test.run', 'TestCmdStreamDecoderReadsLargeInput', '-test.timeout', '5m')
@@ -125,6 +125,15 @@ jobs:
           gh release download $env:WINCNI_VERSION -R microsoft/windows-container-networking -p "windows-container-networking-cni-amd64-$env:WINCNI_VERSION.zip" -O $zip
           if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:WINCNI_SHA256) { throw 'windows-container-networking digest mismatch' }
           Expand-Archive $zip "$root\cni\bin"
+          # Docker's service creates the host's nat network; it is not started on every image.
+          if (-not (Get-NetIPAddress -InterfaceAlias 'vEthernet (nat)' -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+            Start-Service docker
+            $deadline = (Get-Date).AddMinutes(3)
+            while (-not (Get-NetIPAddress -InterfaceAlias 'vEthernet (nat)' -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+              if ((Get-Date) -gt $deadline) { throw 'the nat network did not appear' }
+              Start-Sleep -Seconds 1
+            }
+          }
           $nat = Get-NetIPAddress -InterfaceAlias 'vEthernet (nat)' -AddressFamily IPv4
           $ip = ([IPAddress]$nat.IPAddress).GetAddressBytes()
           $net = (0..3 | ForEach-Object { $m = [Math]::Max(0, [Math]::Min(8, $nat.PrefixLength - 8 * $_)); $ip[$_] -band (256 - [int][Math]::Pow(2, 8 - $m)) }) -join '.'
@@ -156,13 +165,13 @@ jobs:
             if ($p.HasExited -or (Get-Date) -gt $deadline) { Get-Content $log; throw 'containerd did not start' }
             Start-Sleep -Milliseconds 500
           }
-          $testArgs = @('-test.v', '-test.run', '^TestImageVolumeCimFS$', '-test.timeout', '30m',
+          $testArgs = @('-test.v', '-test.run', '^TestImageVolumeCimFS', '-test.timeout', '30m',
             '--cri-endpoint=npipe://./pipe/containerd-containerd', "--containerd-bin=$root\containerd.exe")
           $out = & .\candidate\cri-integration.test.exe @testArgs 2>&1
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
-          if ($out -match '--- SKIP' -or $out -notmatch '--- PASS: TestImageVolumeCimFS') { throw 'TestImageVolumeCimFS did not run and pass' }
+          if ($out -match '--- SKIP' -or $out -notmatch '--- PASS: TestImageVolumeCimFS ' -or $out -notmatch '--- PASS: TestImageVolumeCimFSAfterVolumeGone ') { throw 'the CimFS image volume tests did not all run and pass' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
