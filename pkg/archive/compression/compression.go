@@ -295,23 +295,49 @@ var cmdStreamChunkPool = sync.Pool{
 	New: func() any { return make([]byte, cmdStreamChunkSize) },
 }
 
-// cmdStream runs cmd with in as its stdin and returns its stdout. The output
-// is read ahead into up to cmdStreamChunks chunks, so the decoder keeps running
-// while the consumer is busy with earlier output instead of stalling as soon
-// as the OS pipe buffer is full.
+// cmdStream runs cmd with in as its stdin and returns its stdout. Input is
+// written and output is read ahead in chunks of cmdStreamChunkSize through
+// pipes that buffer a whole chunk, up to cmdStreamChunks chunks ahead of the
+// consumer, so the decoder keeps running while the consumer is busy with
+// earlier output.
 func cmdStream(cmd *exec.Cmd, in io.Reader) (io.ReadCloser, error) {
-	cmd.Stdin = in
-	stdout, err := cmd.StdoutPipe()
+	stdinR, stdinW, err := newCmdPipe()
 	if err != nil {
+		return nil, err
+	}
+	stdoutR, stdoutW, err := newCmdPipe()
+	if err != nil {
+		stdinR.Close()
+		stdinW.Close()
 		return nil, err
 	}
 
 	var errBuf bytes.Buffer
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
 	cmd.Stderr = &errBuf
 
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	stdinR.Close()
+	stdoutW.Close()
+	if err != nil {
+		stdinW.Close()
+		stdoutR.Close()
 		return nil, err
 	}
+
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		defer stdinW.Close()
+		if in == nil {
+			return
+		}
+		buf := cmdStreamChunkPool.Get().([]byte)
+		defer cmdStreamChunkPool.Put(buf)
+		// Hide ReaderFrom and WriterTo so the copy moves whole chunks.
+		_, _ = io.CopyBuffer(struct{ io.Writer }{stdinW}, struct{ io.Reader }{in}, buf)
+	}()
 
 	r := &readAhead{
 		chunks: make(chan []byte, cmdStreamChunks),
@@ -319,30 +345,36 @@ func cmdStream(cmd *exec.Cmd, in io.Reader) (io.ReadCloser, error) {
 	}
 	go func() {
 		defer close(r.chunks)
+		defer stdoutR.Close()
+		wait := func() error {
+			err := cmd.Wait()
+			<-copied
+			return err
+		}
 		for {
 			buf := cmdStreamChunkPool.Get().([]byte)
-			n, err := io.ReadFull(stdout, buf)
+			n, err := io.ReadFull(stdoutR, buf)
 			if n > 0 {
 				select {
 				case r.chunks <- buf[:n]:
 				case <-r.done:
 					cmdStreamChunkPool.Put(buf)
 					// Closing the read end fails the decoder's next write.
-					_ = stdout.Close()
-					_ = cmd.Wait()
+					stdoutR.Close()
+					_ = wait()
 					return
 				}
 			} else {
 				cmdStreamChunkPool.Put(buf)
 			}
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				if err := cmd.Wait(); err != nil {
+				if err := wait(); err != nil {
 					r.err = fmt.Errorf("%s: %s", err, errBuf.String())
 				}
 				return
 			}
 			if err != nil {
-				_ = cmd.Wait()
+				_ = wait()
 				r.err = err
 				return
 			}
