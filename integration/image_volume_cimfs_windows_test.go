@@ -92,12 +92,12 @@ func startCimfsImageVolumeContainer(t *testing.T, sb string, sbConfig *runtime.P
 		}
 	}
 
-	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c",
-		`if exist "` + cimfsImageVolumePath + `\Program Files\dotnet\dotnet.exe" echo top-layer& if exist "` + cimfsImageVolumePath + `\License.txt" echo base-layer`},
-		time.Minute)
-	require.NoError(t, err, "stderr: %s", stderr)
-	require.Contains(t, string(stdout), "top-layer", "a file from the volume image's top layer")
-	require.Contains(t, string(stdout), "base-layer", "a file from the volume image's base layer")
+	stdout, stderr, err := runtimeService.ExecSync(cn, []string{"cmd", "/c", `dir /b /s ` + cimfsImageVolumePath + `\dotnet.exe`}, time.Minute)
+	require.NoError(t, err, "a file from the volume image's top layer: %s %s", stdout, stderr)
+	require.Contains(t, strings.ToLower(string(stdout)), strings.ToLower(cimfsImageVolumePath+`\Program Files\dotnet\dotnet.exe`))
+	stdout, stderr, err = runtimeService.ExecSync(cn, []string{"cmd", "/c", `type ` + cimfsImageVolumePath + `\License.txt`}, time.Minute)
+	require.NoError(t, err, "a file from the volume image's base layer: %s", stderr)
+	require.NotEmpty(t, stdout, "License.txt from the volume image's base layer")
 
 	_, _, err = runtimeService.ExecSync(cn, []string{"cmd", "/c", `echo x>` + cimfsImageVolumePath + `\written.txt`}, time.Minute)
 	require.Error(t, err, "a write to the read-only image volume succeeded")
