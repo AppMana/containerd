@@ -233,6 +233,11 @@ func cimfsMountRoot(t *testing.T, cn, containerPath string) string {
 // sees of the scratch volumes at roots.
 func stopCimfsPod(t *testing.T, sb string, roots ...string) {
 	t.Helper()
+	require.NoError(t, stopCimfsPodLogged(t, sb, roots...))
+}
+
+func stopCimfsPodLogged(t *testing.T, sb string, roots ...string) error {
+	t.Helper()
 	err := runtimeService.StopPodSandbox(sb)
 	if err == nil {
 		err = runtimeService.RemovePodSandbox(sb)
@@ -253,7 +258,7 @@ func stopCimfsPod(t *testing.T, sb string, roots ...string) {
 		out, _ := exec.Command("whoami", "/priv").CombinedOutput()
 		t.Logf("whoami /priv:\n%s", out)
 	}
-	require.NoError(t, err)
+	return err
 }
 
 func cmdOutput(t *testing.T, cn, command string) string {
@@ -287,10 +292,12 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	sb, err := runtimeService.RunPodSandbox(sbConfig, *runtimeHandler)
 	require.NoError(t, err)
 	stopped := false
+	var roots []string
 	defer func() {
 		if !stopped {
-			runtimeService.StopPodSandbox(sb)
-			runtimeService.RemovePodSandbox(sb)
+			if err := stopCimfsPodLogged(t, sb, roots...); err != nil {
+				t.Errorf("stop the pod: %v", err)
+			}
 		}
 	}()
 	run := func(name string, opts ...ContainerOpts) string {
@@ -306,10 +313,15 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 		WithWritableImageVolumeMount(volumeImage, "other", `C:\other`),
 		WithImageVolumeMount(volumeImage, "", `C:\ro`))
 	second := run("second", WithWritableImageVolumeMount(volumeImage, "scratch", `C:\scratch-again`))
+	roots = []string{
+		cimfsMountRoot(t, first, `C:\scratch`),
+		cimfsMountRoot(t, first, `C:\other`),
+		cimfsMountRoot(t, first, `C:\ro`),
+	}
 
 	// Build tools delete image files, create directories and files, replace
 	// image files by moving a temporary file over them, and create then delete.
-	cmdOutput(t, first, `del /s /q C:\scratch\LICENSE.txt`)
+	cmdOutput(t, first, `del /f /s /q C:\scratch\LICENSE.txt`)
 	cmdOutput(t, first, `echo new>C:\scratch\new.txt`)
 	cmdOutput(t, first, `mkdir C:\scratch\Resources && echo created>C:\scratch\Resources\run.json`)
 	cmdOutput(t, first, `echo renamed>C:\scratch\hosts.tmp && move /y C:\scratch\hosts.tmp C:\scratch`+cimfsHosts)
@@ -330,11 +342,6 @@ func TestImageVolumeCimFSWritable(t *testing.T) {
 	}
 	cmdFails(t, first, `echo x>C:\ro\denied.txt`)
 
-	roots := []string{
-		cimfsMountRoot(t, first, `C:\scratch`),
-		cimfsMountRoot(t, first, `C:\other`),
-		cimfsMountRoot(t, first, `C:\ro`),
-	}
 	require.Equal(t, roots[0], cimfsMountRoot(t, second, `C:\scratch-again`), "containers of a pod share a writable volume")
 	require.NotEqual(t, roots[0], roots[1], "each writable volume has its own scratch")
 
