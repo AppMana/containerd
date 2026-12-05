@@ -31,7 +31,8 @@ func TestCmdStreamDecoderReadsLargeInput(t *testing.T) {
 	const size = 64 << 20
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), stdinReadsHelperEnv+"=1")
-	out, err := cmdStream(cmd, bytes.NewReader(make([]byte, size)))
+	// DecompressStream hands the decoder its bufferedReader.
+	out, err := cmdStream(cmd, newBufferedReader(bytes.NewReader(make([]byte, size))))
 	if err != nil {
 		t.Fatal(err)
 	}
