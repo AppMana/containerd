@@ -138,7 +138,10 @@ jobs:
           $exe = Join-Path $env:RUNNER_TEMP 'unionfs-cim-rename.exe'
           go -C .github/repro/unionfs-cim-rename build -o $exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = & $exe (Join-Path $env:RUNNER_TEMP 'unionfs-cim-rename') $blob 2>&1
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Continue'
+          $out = & $exe (Join-Path $env:RUNNER_TEMP 'unionfs-cim-rename') $blob 2>&1 | ForEach-Object { "$_" }
+          $ErrorActionPreference = 'Stop'
           $code = $LASTEXITCODE
           $out
           $text = $out -join "`n"
