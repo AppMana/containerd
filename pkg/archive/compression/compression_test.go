@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -34,9 +35,30 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(stdinReadsHelperEnv) == "1" {
+		stdinReadsHelper()
+		os.Exit(0)
+	}
 	// Force initPigz to be called, so tests start with the same initial state
 	gzipDecompress(context.Background(), strings.NewReader(""))
 	os.Exit(m.Run())
+}
+
+const stdinReadsHelperEnv = "COMPRESSION_TEST_STDIN_READS_HELPER"
+
+// stdinReadsHelper stands in for an external decoder: it reads stdin with a
+// large buffer, as igzip does, and prints the largest single read.
+func stdinReadsHelper() {
+	buf := make([]byte, 4<<20)
+	largest := 0
+	for {
+		n, err := os.Stdin.Read(buf)
+		largest = max(largest, n)
+		if err != nil {
+			break
+		}
+	}
+	fmt.Print(largest)
 }
 
 // generateData generates data that composed of 2 random parts
