@@ -171,7 +171,8 @@ jobs:
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { Get-Content $log -Tail 300; exit $code }
-          if ($out -match '--- SKIP' -or $out -notmatch '--- PASS: TestImageVolumeCimFS ' -or $out -notmatch '--- PASS: TestImageVolumeCimFSAfterVolumeGone ') { throw 'the CimFS image volume tests did not all run and pass' }
+          $text = $out -join "`n"
+          if ($text -match '--- SKIP' -or $text -notmatch '--- PASS: TestImageVolumeCimFS ' -or $text -notmatch '--- PASS: TestImageVolumeCimFSAfterVolumeGone ') { throw 'the CimFS image volume tests did not all run and pass' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
