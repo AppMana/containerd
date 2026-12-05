@@ -150,6 +150,7 @@ jobs:
           } elseif ($code -ne 0 -or $text -notmatch '(?m)^PASS') {
             throw "expected the rename to pass on build $build"
           }
+          exit 0
       - uses: actions/download-artifact@v4
         with:
           name: windows-runtime-${{ github.sha }}
